@@ -4,6 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Taurus — Real-Time Tracking &amp; Pan-Tilt Control</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three/three.module.min.js",
+        "three/addons/": "/static/vendor/three/"
+      }
+    }
+  </script>
   <style>
     /* Strict Single-Color Theme: Matte Obsidian + Single Steel-Blue Accent (#4ea8de) */
     :root {
@@ -237,6 +245,98 @@
       user-select: none;
     }
 
+    .view-toggle {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .view-toggle button {
+      padding: 4px 10px;
+      font-size: 11px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+
+    .view-toggle button.active {
+      background: var(--accent-mid);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .view3d-stage {
+      position: absolute;
+      inset: 0;
+      background: #000000;
+      display: none;
+      z-index: 4;
+      overflow: hidden;
+    }
+
+    .view3d-stage.active {
+      display: block;
+    }
+
+    .view3d-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    .view3d-toolbar {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      z-index: 6;
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .view3d-hud {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      z-index: 6;
+      background: rgba(10, 14, 20, 0.78);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 11px;
+      min-width: 195px;
+      backdrop-filter: blur(4px);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      pointer-events: none;
+    }
+
+    .view3d-hud .hud-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .view3d-empty {
+      position: absolute;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 6;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(14, 17, 23, 0.82);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 11px;
+      pointer-events: none;
+    }
+
     .gesture-stage {
       position: relative;
       background: #05070b;
@@ -415,7 +515,13 @@
     <section class="left-col">
       <div class="card">
         <div class="card-head">
-          <span class="card-title">Live Pi Camera — Real-Time Tracking</span>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span class="card-title">Live Pi Camera — Real-Time Tracking</span>
+            <div class="view-toggle" role="tablist" aria-label="Primary viewport mode">
+              <button id="btn-view-live" class="active" role="tab" aria-selected="true">Live Feed</button>
+              <button id="btn-view-3d" role="tab" aria-selected="false">3D View</button>
+            </div>
+          </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button id="btn-unlock">Unlock Ball</button>
             <button id="btn-flip180" class="active">Flip 180°: ON</button>
@@ -425,6 +531,20 @@
         </div>
         <div class="feed-wrap">
           <img id="pi-img" src="/pi_feed" alt="Live Pi Camera Feed" title="Click a confirmed yellow ball to lock onto it" />
+          <div id="view3d-stage" class="view3d-stage" aria-label="Real-Time 3D View">
+            <div id="view3d-canvas" class="view3d-canvas"></div>
+            <div class="view3d-toolbar">
+              <button id="btn-3d-reset" class="primary">Reset view</button>
+            </div>
+            <div class="view3d-hud">
+              <div class="hud-row"><span class="label">Balls</span><span class="val-accent" id="v3d-count">0</span></div>
+              <div class="hud-row"><span class="label">X / Y / Z</span><span class="val" id="v3d-xyz">--</span></div>
+              <div class="hud-row"><span class="label">Rate</span><span class="val" id="v3d-rate">0.0 Hz</span></div>
+              <div class="hud-row"><span class="label">Latency</span><span class="val" id="v3d-latency">-- ms</span></div>
+              <div class="hud-row"><span class="label">3D Link</span><span class="val" id="v3d-conn">Standby</span></div>
+            </div>
+            <div id="v3d-empty" class="view3d-empty">No ball detected</div>
+          </div>
         </div>
         <div class="card-foot">
           <span>Click any confirmed yellow ball to lock, or use 2-hand gesture lock (Left Pointer + Right Fist).</span>
@@ -471,8 +591,9 @@
           <div class="gesture-idle" id="gesture-idle">
             <strong>GESTURES OFF</strong>
             Click <strong>Enable Gesture</strong> to turn on the webcam.<br />
-            Left Index: Pointer &amp; Circle Turn Trigger<br />
-            Right Fist: Lock onto Ball (Open to Unlock)
+            Left Index: Magnetic Pointer<br />
+            Right Fist: Lock onto Ball (Open to Unlock)<br />
+            Right Index Circle (Hold): Send Trigger
           </div>
         </div>
         <div class="card-foot">
@@ -493,7 +614,7 @@
               <button id="jog-up" title="Tilt Up">▲</button>
               <span class="empty"></span>
               <button id="jog-left" title="Pan Left">◀</button>
-              <button id="btn-center" class="primary" title="Move to Calibrated Center (0, 0)">0,0</button>
+              <button id="btn-center" class="primary" title="Move to Home Center (0° pan, 0° tilt)">HOME</button>
               <button id="jog-right" title="Pan Right">▶</button>
               <span class="empty"></span>
               <button id="jog-down" title="Tilt Down">▼</button>
@@ -606,8 +727,13 @@
       const gHead = document.getElementById("gesture-hand-lbl");
       const gDetail = document.getElementById("gesture-detail-lbl");
       if (s.gesture_active) {
-        const lStr = s.gesture.left_detected ? (s.gesture.index_only ? "LEFT-CIRCLE" : "LEFT-POINTER") : "L: none";
-        const rStr = s.gesture.right_detected ? (s.gesture.right_fist ? "R-FIST (LOCK)" : "R-OPEN") : "R: none";
+        const lStr = s.gesture.left_detected ? "LEFT-POINTER" : "L: none";
+        const pct = Math.round((s.gesture.circle_progress || 0) * 100);
+        const rStr = s.gesture.right_detected
+          ? (s.gesture.index_only
+              ? (pct > 0 ? `R-CIRCLE (${pct}%)` : "R-CIRCLE")
+              : (s.gesture.right_fist ? "R-FIST (LOCK)" : "R-OPEN"))
+          : "R: none";
         gHead.textContent = `${s.gesture_fps.toFixed(0)} FPS`;
         gDetail.textContent = `${lStr} · ${rStr}`;
       } else {
@@ -772,7 +898,7 @@
     document.getElementById("jog-right").addEventListener("click", () => runGimbal("/api/gimbal/jog", { d_pan_deg: stepDeg(), d_tilt_deg: 0 }, `Pan +${stepDeg()}°`));
     document.getElementById("jog-up").addEventListener("click", () => runGimbal("/api/gimbal/jog", { d_pan_deg: 0, d_tilt_deg: stepDeg() }, `Tilt +${stepDeg()}°`));
     document.getElementById("jog-down").addEventListener("click", () => runGimbal("/api/gimbal/jog", { d_pan_deg: 0, d_tilt_deg: -stepDeg() }, `Tilt -${stepDeg()}°`));
-    document.getElementById("btn-center").addEventListener("click", () => runGimbal("/api/gimbal/center", {}, "Centered servos to (0°, 0°)."));
+    document.getElementById("btn-center").addEventListener("click", () => runGimbal("/api/gimbal/center", {}, "Moved servos to home center (0° pan, 0° tilt)."));
     document.getElementById("btn-set-zero").addEventListener("click", () => runGimbal("/api/gimbal/set_zero", {}, "Saved current servo pose as new (0°, 0°) center."));
     document.getElementById("btn-detach").addEventListener("click", () => runGimbal("/api/gimbal/detach", {}, "Servos detached (PWM off)."));
     document.getElementById("btn-inv-pan").addEventListener("click", () => postJson("/api/gimbal/calibrate", { invert_pan: !(latestState?.gimbal?.invert_pan) }));
@@ -780,6 +906,38 @@
     document.getElementById("btn-exit-track").addEventListener("click", () => postJson("/api/gimbal/calibrate", { exit_track_enabled: !(latestState?.exit_track_enabled) }));
     document.getElementById("btn-test-pan").addEventListener("click", () => runGimbal("/api/gimbal/test", { axis: "pan" }, "Running smooth Pan calibration sweep..."));
     document.getElementById("btn-test-tilt").addEventListener("click", () => runGimbal("/api/gimbal/test", { axis: "tilt" }, "Running smooth Tilt calibration sweep..."));
+  </script>
+  <script type="module">
+    import { createView3D } from "/static/view3d.js";
+
+    const btnLive = document.getElementById("btn-view-live");
+    const btn3d = document.getElementById("btn-view-3d");
+    const stage3d = document.getElementById("view3d-stage");
+    const canvasHost = document.getElementById("view3d-canvas");
+
+    const view3d = createView3D(canvasHost, {
+      count: document.getElementById("v3d-count"),
+      xyz: document.getElementById("v3d-xyz"),
+      rate: document.getElementById("v3d-rate"),
+      latency: document.getElementById("v3d-latency"),
+      conn: document.getElementById("v3d-conn"),
+      empty: document.getElementById("v3d-empty"),
+    });
+    window.TaurusView3D = view3d;
+
+    function setPrimaryView(mode) {
+      const show3d = mode === "3d";
+      stage3d.classList.toggle("active", show3d);
+      btnLive.classList.toggle("active", !show3d);
+      btn3d.classList.toggle("active", show3d);
+      btnLive.setAttribute("aria-selected", String(!show3d));
+      btn3d.setAttribute("aria-selected", String(show3d));
+      view3d.setVisible(show3d);
+    }
+
+    btnLive.addEventListener("click", () => setPrimaryView("live"));
+    btn3d.addEventListener("click", () => setPrimaryView("3d"));
+    document.getElementById("btn-3d-reset").addEventListener("click", () => view3d.resetView());
   </script>
 </body>
 </html>

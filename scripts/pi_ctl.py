@@ -7,6 +7,7 @@ Subcommands:
   status      Query http://pihost.local:7123/health and print live status
   center      Send UDP center (0, 0) command to Pi servos
   test-servos Send a gentle TOP_RIGHT (+10 pan, +8 tilt) test trigger, then center
+  check-hw    Check Pi throttling (vcgencmd get_throttled), PWM overlay & rpi-hardware-pwm
 """
 
 from __future__ import annotations
@@ -23,7 +24,9 @@ import paramiko
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_CAM_SCRIPT = PROJECT_ROOT / "cam_stream.py"
+LOCAL_TILT_TEST_SCRIPT = PROJECT_ROOT / "scripts" / "test_tilt_gpio13.py"
 REMOTE_CAM_SCRIPT = "/home/sidd8080/Taurus_starforge/cam_stream.py"
+REMOTE_TILT_TEST_SCRIPT = "/home/sidd8080/Taurus_starforge/test_tilt_gpio13.py"
 REMOTE_LOG = "/home/sidd8080/Taurus_starforge/cam_stream.log"
 
 PI_HOST = os.getenv("TAURUS_PI_HOST", "pihost.local")
@@ -137,13 +140,74 @@ def cmd_test_servos() -> int:
     return 0 if (ack1 and ack1.get("ok") and ack2 and ack2.get("ok")) else 1
 
 
+def cmd_sync_tilt_test() -> int:
+    print(f"[pi_ctl] Connecting to {PI_USER}@{PI_HOST} to upload test_tilt_gpio13.py...")
+    client = _ssh_connect()
+    try:
+        sftp = client.open_sftp()
+        sftp.put(str(LOCAL_TILT_TEST_SCRIPT), REMOTE_TILT_TEST_SCRIPT)
+        sftp.close()
+        print(f"[pi_ctl] Uploaded {REMOTE_TILT_TEST_SCRIPT}")
+        print(f"Run via SSH:\n  ssh {PI_USER}@{PI_HOST}\n  pkill -x python3 || true\n  python3 {REMOTE_TILT_TEST_SCRIPT}")
+        return 0
+    finally:
+        client.close()
+
+
+def _decode_throttled(hex_str: str) -> list[str]:
+    flags = {
+        0: "Under-voltage detected NOW",
+        1: "Arm frequency capped NOW",
+        2: "Currently throttled NOW",
+        3: "Soft temperature limit active NOW",
+        16: "Under-voltage has occurred since boot",
+        17: "Arm frequency capping has occurred since boot",
+        18: "Throttling has occurred since boot",
+        19: "Soft temperature limit has occurred since boot",
+    }
+    try:
+        val = int(hex_str.split("=")[-1].strip(), 16)
+    except Exception:
+        return [f"Could not parse: {hex_str!r}"]
+    if val == 0:
+        return ["OK (0x0 — no under-voltage or throttling detected)"]
+    return [desc for bit, desc in flags.items() if val & (1 << bit)]
+
+
+def cmd_check_hw() -> int:
+    print(f"[pi_ctl] Running read-only hardware diagnostics on {PI_USER}@{PI_HOST}...")
+    client = _ssh_connect()
+    try:
+        checks = [
+            ("vcgencmd get_throttled", "vcgencmd get_throttled"),
+            ("boot config pwm lines", "grep -n 'pwm' /boot/firmware/config.txt 2>/dev/null || echo 'NONE'"),
+            ("GPIO 12/13 pinmux", "pinctrl get 12,13 2>/dev/null || raspi-gpio get 12,13 2>/dev/null || echo 'N/A'"),
+            ("/sys/class/pwm", "ls -la /sys/class/pwm /sys/class/pwm/pwmchip0 2>/dev/null || echo 'NO_PWM_SYSFS'"),
+            ("rpi-hardware-pwm", "python3 -c 'import rpi_hardware_pwm; print(rpi_hardware_pwm.__file__)' 2>&1"),
+            ("current cam_stream.py", "ps aux | grep -E 'cam_stream|pi_stream' | grep -v grep || echo 'NOT_RUNNING'"),
+        ]
+        for label, cmd in checks:
+            rc, out, err = _ssh_exec(client, cmd)
+            print(f"\n=== {label} (rc={rc}) ===")
+            if out.strip():
+                print(out.strip())
+                if label == "vcgencmd get_throttled":
+                    for note in _decode_throttled(out.strip()):
+                        print(f"  -> {note}")
+            if err.strip():
+                print("STDERR:", err.strip())
+        return 0
+    finally:
+        client.close()
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 1
     action = sys.argv[1].lower()
     if action == "start":
-        return cmd_start("gpio")
+        return cmd_start("hwpwm")
     if action == "start-mock":
         return cmd_start("mock")
     if action == "stop":
@@ -154,6 +218,10 @@ def main() -> int:
         return cmd_center()
     if action == "test-servos":
         return cmd_test_servos()
+    if action == "sync-tilt-test":
+        return cmd_sync_tilt_test()
+    if action == "check-hw":
+        return cmd_check_hw()
     print(f"Unknown action: {action}\n{__doc__}", file=sys.stderr)
     return 1
 

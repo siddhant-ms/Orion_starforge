@@ -16,7 +16,9 @@ from fastapi.testclient import TestClient
 
 from backend.realtime_dashboard import create_app
 from taurus.vision.hand_gestures import (
-    detect_circle_direction,
+    CIRCLE_TRIGGER_NAME,
+    analyze_circle_gesture,
+    detect_circle_gesture,
     is_closed_fist,
     is_index_only_pose,
     map_cam_to_canvas,
@@ -108,13 +110,28 @@ class RealtimeSystemTests(unittest.TestCase):
         idx_only = _make_hand(extended_fingers={"idx"})
         self.assertTrue(is_index_only_pose(idx_only))
 
-        # Generate clockwise and anticlockwise circles in image coordinates (+y down -> +angle is clockwise)
-        cw = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 4.5, 20))]
-        ccw = [(0.5 + 0.12 * math.cos(-a), 0.5 + 0.12 * math.sin(-a), i * 0.04) for i, a in enumerate(np.linspace(0, 4.5, 20))]
-        d_cw, _ = detect_circle_direction(cw)
-        d_ccw, _ = detect_circle_direction(ccw)
-        self.assertEqual(d_cw, "TURN_CLOCKWISE")
-        self.assertEqual(d_ccw, "TURN_ANTICLOCKWISE")
+        # Quick half-circle (< duration & < sweep) must NOT trigger yet
+        short_arc = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.03) for i, a in enumerate(np.linspace(0, 4.5, 16))]
+        self.assertIsNone(detect_circle_gesture(short_arc)[0])
+
+        # Sustained circular motion in EITHER direction (~1.5 loops over ~1.2s) triggers single CIRCLE_TRIGGER
+        cw = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 9.5, 32))]
+        ccw = [(0.5 + 0.12 * math.cos(-a), 0.5 + 0.12 * math.sin(-a), i * 0.04) for i, a in enumerate(np.linspace(0, 9.5, 32))]
+        g_cw, _ = detect_circle_gesture(cw)
+        g_ccw, _ = detect_circle_gesture(ccw)
+        self.assertEqual(g_cw, CIRCLE_TRIGGER_NAME)
+        self.assertEqual(g_ccw, CIRCLE_TRIGGER_NAME)
+
+        # Partial sustained circle reports intermediate progress (0 < progress < 1) without firing
+        partial = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 5.0, 16))]
+        trig_p, _, prog_p = analyze_circle_gesture(partial)
+        self.assertFalse(trig_p)
+        self.assertGreater(prog_p, 0.2)
+        self.assertLess(prog_p, 1.0)
+
+        # Linear back-and-forth shaking must NOT trigger
+        shake = [(0.5 + 0.12 * math.sin(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 12.0, 36))]
+        self.assertIsNone(detect_circle_gesture(shake)[0])
 
         cx, cy = map_cam_to_canvas(0.5, 0.5, 1280, 720)
         self.assertAlmostEqual(cx, 640.0, delta=1.0)
@@ -133,6 +150,15 @@ class RealtimeSystemTests(unittest.TestCase):
             self.assertIn("Stop Gesture", r_home.text)
             self.assertIn("Gesture Control Feed", r_home.text)
             self.assertIn("Pan-Tilt Calibration", r_home.text)
+            self.assertIn("Live Feed", r_home.text)
+            self.assertIn("3D View", r_home.text)
+            self.assertIn("Reset view", r_home.text)
+            self.assertIn("/static/vendor/three/three.module.min.js", r_home.text)
+
+            # Verify offline static Three.js & 3D scene assets are served locally
+            self.assertEqual(client.get("/static/view3d.js").status_code, 200)
+            self.assertEqual(client.get("/static/vendor/three/three.module.min.js").status_code, 200)
+            self.assertEqual(client.get("/static/vendor/three/OrbitControls.js").status_code, 200)
 
             # Verify NO sliders exist anywhere in the dashboard
             self.assertNotIn("Yellow Ball Precision Filter", r_home.text)

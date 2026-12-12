@@ -34,6 +34,7 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +44,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from digital_twin.pipeline import CustomPiStreamReader
 from taurus.config import provisional_config
 from taurus.tracking.boundary_tracker import AsyncPiServoSender, BoundaryPanTiltController
+from taurus.tracking.stable_tracker import (
+    StableBallTracker,
+    draw_tracker_overlay,
+    load_stable_tracker_config,
+)
 from taurus.vision.hand_gestures import (
     CAM_H,
     CAM_W,
@@ -53,6 +59,7 @@ from taurus.vision.hand_gestures import (
 from taurus.vision.yellow_detector import RealtimeYellowBallDetector
 
 DASHBOARD_HTML = Path(__file__).resolve().parent / "realtime_dashboard.html"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "hand_landmarker.task"
 
 
@@ -167,15 +174,32 @@ class RealtimeDashboardRuntime:
         self.model_path = Path(model_path)
 
         self.cfg = provisional_config()
-        self.detector = RealtimeYellowBallDetector()
+        self.tracker_cfg = load_stable_tracker_config()
+        self.detector = RealtimeYellowBallDetector(
+            hsv_lower=self.tracker_cfg.hsv_lower,
+            hsv_upper=self.tracker_cfg.hsv_upper,
+            min_area_px=self.tracker_cfg.min_area_px,
+            min_circularity=self.tracker_cfg.min_circularity,
+            min_solidity=self.tracker_cfg.min_solidity,
+            min_extent=self.tracker_cfg.min_extent,
+            max_extent=self.tracker_cfg.max_extent,
+            min_fill_ratio=self.tracker_cfg.min_fill_ratio,
+            min_aspect_ratio=self.tracker_cfg.min_aspect_ratio,
+            min_radius_px=self.tracker_cfg.min_radius_px,
+            max_radius_px=self.tracker_cfg.max_radius_px,
+        )
         self.servo_sender = AsyncPiServoSender(self.pi_host, self.pi_servo_port, enabled=True)
-        # Strict exit-only tracking: NEVER jitters while in frame!
+        # Evidence-gated 4-state tracker (TRACKING / CHECKING / FOLLOWING / HOLDING)
+        self.stable_tracker = StableBallTracker(config=self.tracker_cfg, sender=self.servo_sender)
+        # Keep legacy boundary_ctrl reference synced for calibration endpoints
         self.boundary_ctrl = BoundaryPanTiltController(
             config=self.cfg,
             sender=self.servo_sender,
             exit_only=True,
             min_missing_frames=3,
         )
+        self.boundary_ctrl.invert_pan = self.tracker_cfg.invert_pan
+        self.boundary_ctrl.invert_tilt = self.tracker_cfg.invert_tilt
 
         # Runtime flags
         self.stream_active = False
@@ -187,7 +211,7 @@ class RealtimeDashboardRuntime:
         self.aim_assist_on = True
         self.exit_track_enabled = True
 
-        # Gimbal state & calibration cache (full ±90° = 180° physical SG90/MG90S sweep)
+        # Gimbal state & calibration cache
         self.pan_deg = 0.0
         self.tilt_deg = 0.0
         self.pan_offset_deg = 0.0
@@ -312,6 +336,8 @@ class RealtimeDashboardRuntime:
         else:
             mode_txt = "Pi hardware 180° flip" if self.pi_hw_rotate_180 else "PC software 180° flip"
             self._log_event("stream", f"Connected to Pi ({mode_txt}; servo={self.servo_backend}/{self.pwm_driver})")
+            # Push speed/accel limits, home pose & per-axis idle-detach policy from tracker_config.json
+            self.servo_sender.send_async(self.tracker_cfg.servo_calibrate_payload())
 
         self._stream_stop.clear()
         self._stream_reader = CustomPiStreamReader(self.pi_host, self.pi_stream_port)
@@ -342,6 +368,7 @@ class RealtimeDashboardRuntime:
             self.hover_id = None
             self.last_known_pos = None
             self.boundary_ctrl.reset()
+            self.stable_tracker.reset()
         self.detector.reset_tracks()
         self.servo_sender.send_async({"type": "detach", "t": time.time()})
         self.pi_slot.put(
@@ -456,6 +483,7 @@ class RealtimeDashboardRuntime:
             self.lock_source = "manual"
             self.last_known_pos = (float(ball["x"]), float(ball["y"]))
             self.boundary_ctrl.reset()
+            self.stable_tracker.reset()
         self._log_event("lock", f"Manually locked onto {ball['id']} @ ({int(ball['x'])}, {int(ball['y'])})")
         return {"ok": True, "locked_id": ball["id"]}
 
@@ -466,6 +494,7 @@ class RealtimeDashboardRuntime:
             self.lock_source = None
             self.last_known_pos = None
             self.boundary_ctrl.reset()
+            self.stable_tracker.reset()
         if prev:
             self._log_event("lock", f"Unlocked {prev}")
         return {"ok": True, "unlocked": prev}
@@ -548,13 +577,13 @@ class RealtimeDashboardRuntime:
                 circle_txt = ""
                 circle_until = 0.0
                 if res["circle_gesture"] is not None:
-                    turn_dir, sweep_rad = res["circle_gesture"]
-                    circle_txt = f"{turn_dir} ({sweep_rad:+.2f} rad)"
-                    circle_until = now_m + 1.5
+                    gesture_name, sweep_rad = res["circle_gesture"]
+                    circle_txt = f"{gesture_name} ({sweep_rad:.2f} rad)"
+                    circle_until = now_m + 1.8
                     self._log_event(
                         "gesture",
-                        f"Circle gesture: {circle_txt}",
-                        {"gesture": turn_dir, "sweep_rad": sweep_rad, "locked_id": self.locked_id},
+                        f"Circle gesture trigger: {circle_txt}",
+                        {"gesture": gesture_name, "sweep_rad": sweep_rad, "locked_id": self.locked_id},
                     )
 
                 with self._gesture_lock:
@@ -565,6 +594,7 @@ class RealtimeDashboardRuntime:
                         "right_detected": res["right_detected"],
                         "pointer_active": res["pointer_active"],
                         "index_only_active": res["index_only_active"],
+                        "circle_progress": res.get("circle_progress", 0.0),
                         "cursor_pt": res["cursor_pt"],
                         "right_fist_latched": res["right_fist_latched"],
                         "last_circle_text": circle_txt if circle_txt else prev_txt,
@@ -659,6 +689,7 @@ class RealtimeDashboardRuntime:
                         self.lock_source = "gesture"
                         self.last_known_pos = (float(hovered_ball["x"]), float(hovered_ball["y"]))
                         self.boundary_ctrl.reset()
+                        self.stable_tracker.reset()
                         self._log_event(
                             "lock",
                             f"Gesture locked onto {self.locked_id} @ ({int(hovered_ball['x'])}, {int(hovered_ball['y'])})",
@@ -670,6 +701,7 @@ class RealtimeDashboardRuntime:
                         self.lock_source = None
                         self.last_known_pos = None
                         self.boundary_ctrl.reset()
+                        self.stable_tracker.reset()
                         self._log_event("lock", f"Unlocked {prev_id} (right fist opened)")
 
                 locked_ball = (
@@ -681,41 +713,47 @@ class RealtimeDashboardRuntime:
                     self.locked_id = locked_ball["id"]
                     self.last_known_pos = (float(locked_ball["x"]), float(locked_ball["y"]))
 
-                # 4. Exit-only pan-tilt trigger (NEVER jitters while ball is inside the frame!)
-                # Use freshly observed position (coasting tracks count as missing for genuine edge exits)
-                decision = None
-                if self.exit_track_enabled and self.locked_id is not None and not self._test_running:
-                    freshly_seen = locked_ball is not None and not locked_ball.get("coasting", False)
-                    ball_pos = (float(locked_ball["x"]), float(locked_ball["y"])) if freshly_seen else None
-                    ball_vel = (float(locked_ball["vx"]), float(locked_ball["vy"])) if freshly_seen else (0.0, 0.0)
-                    decision = self.boundary_ctrl.update(
-                        locked_id=self.locked_id,
-                        ball_pos=ball_pos,
-                        ball_vel=ball_vel,
+                # 4. Pure deadband tracking: NO BALL = NO MOVEMENT; confirm 5 frames; inside deadband =
+                #    NO MOVEMENT; outside 3 frames = smooth correction until inner 80%; ball gone = stop & stay.
+                move_cmd = None
+                if self.exit_track_enabled and not self._test_running:
+                    if self.locked_id is not None:
+                        freshly_seen = locked_ball is not None and not locked_ball.get("coasting", False)
+                        feed_balls = [locked_ball] if freshly_seen and locked_ball is not None else []
+                    else:
+                        feed_balls = [b for b in detections if not b.get("coasting", False)]
+
+                    move_cmd = self.stable_tracker.update(
+                        balls=feed_balls,
                         frame_w=fw,
                         frame_h=fh,
                         now=now_mono,
+                        pan_deg=self.pan_deg,
+                        tilt_deg=self.tilt_deg,
                     )
-                    if decision is not None:
+                    if move_cmd is not None:
                         self._log_event(
                             "gimbal",
-                            f"Ball exited {decision.zone} -> turn pan={decision.d_pan_deg:+.1f}° tilt={decision.d_tilt_deg:+.1f}° (step {decision.step_index})",
-                            {"event": decision.event, "zone": decision.zone, "target_id": decision.target_id},
+                            move_cmd.reason,
+                            {
+                                "state": move_cmd.state.value,
+                                "axis": move_cmd.axis,
+                                "d_pan_deg": move_cmd.d_pan_deg,
+                                "d_tilt_deg": move_cmd.d_tilt_deg,
+                            },
                         )
+                else:
+                    self.stable_tracker.reset()
 
+                tracker_snap = self.stable_tracker.snapshot()
                 cur_locked_id = self.locked_id
 
-            # 5. Annotate live Pi frame
-            vis = frame.copy()
+            # 5. Annotate live Pi frame (state badge, 30% deadband, 15% edge zones, velocity arrow)
+            vis = draw_tracker_overlay(frame, tracker_snap)
             if self.show_mask:
                 mask_bgr = np.zeros_like(vis)
                 mask_bgr[mask > 0] = (0, 235, 255)
                 vis = cv2.addWeighted(vis, 0.55, mask_bgr, 0.65, 0)
-
-            # Subtle boundary guide box
-            mx = int(fw * self.cfg.boundary_margin_x)
-            my = int(fh * self.cfg.boundary_margin_y)
-            cv2.rectangle(vis, (mx, my), (fw - mx, fh - my), (55, 78, 102), 1, cv2.LINE_AA)
 
             # Draw detected yellow balls
             for d in detections:
@@ -817,6 +855,7 @@ class RealtimeDashboardRuntime:
         with self._gesture_lock:
             g = dict(self._gesture_state)
 
+        tracker_snap = self.stable_tracker.snapshot()
         return {
             "stream_active": self.stream_active,
             "pi_connected": bool(self._stream_reader.connected) if self._stream_reader is not None else False,
@@ -834,10 +873,19 @@ class RealtimeDashboardRuntime:
             "lock_source": lock_source,
             "hover_id": hover_id,
             "balls": balls_summary,
+            "tracker": {
+                "state": tracker_snap.state.value,
+                "confirm_count": tracker_snap.confirm_count,
+                "confirm_target": tracker_snap.confirm_target,
+                "pan_outside_frames": tracker_snap.pan_outside_frames,
+                "tilt_outside_frames": tracker_snap.tilt_outside_frames,
+                "last_reason": tracker_snap.last_reason,
+            },
             "gesture": {
                 "left_detected": g["left_detected"],
                 "right_detected": g["right_detected"],
                 "index_only": g["index_only_active"],
+                "circle_progress": g.get("circle_progress", 0.0),
                 "right_fist": g["right_fist_latched"],
             },
             "gimbal": {
@@ -969,6 +1017,8 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
 
     app = FastAPI(title="Taurus Real-Time Tracking & Gimbal Dashboard", lifespan=lifespan)
     app.state.rt = rt
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> FileResponse:
@@ -1055,7 +1105,7 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
 
     @app.post("/api/gimbal/center")
     async def api_gimbal_center() -> dict[str, Any]:
-        rt._log_event("gimbal", "Centering gimbal to calibrated (0°, 0°)")
+        rt._log_event("gimbal", "Centering gimbal to (0°, 0°)")
         return await asyncio.to_thread(rt.send_gimbal_cmd, {"type": "center"})
 
     @app.post("/api/gimbal/set_zero")
@@ -1077,8 +1127,10 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
     async def api_gimbal_calibrate(req: GimbalCalibrateReq) -> dict[str, Any]:
         if req.invert_pan is not None:
             rt.boundary_ctrl.invert_pan = bool(req.invert_pan)
+            rt.tracker_cfg.invert_pan = bool(req.invert_pan)
         if req.invert_tilt is not None:
             rt.boundary_ctrl.invert_tilt = bool(req.invert_tilt)
+            rt.tracker_cfg.invert_tilt = bool(req.invert_tilt)
         if req.exit_pan_step_deg is not None:
             rt.boundary_ctrl.pan_step_deg = max(4.0, min(35.0, float(req.exit_pan_step_deg)))
         if req.exit_tilt_step_deg is not None:
@@ -1087,6 +1139,7 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
             rt.exit_track_enabled = bool(req.exit_track_enabled)
             if not rt.exit_track_enabled:
                 rt.boundary_ctrl.reset()
+                rt.stable_tracker.reset()
 
         pi_payload: dict[str, Any] = {
             "type": "calibrate",
@@ -1115,14 +1168,14 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
     @app.post("/api/detector/tune")
     async def api_detector_tune(req: DetectorTuneReq) -> dict[str, Any]:
         if req.reset_defaults:
-            rt.detector.hsv_lower = (19, 100, 90)
-            rt.detector.hsv_upper = (36, 255, 255)
-            rt.detector.min_circularity = 0.65
-            rt.detector.min_solidity = 0.85
-            rt.detector.min_area_px = 250.0
+            rt.detector.hsv_lower = (16, 78, 75)
+            rt.detector.hsv_upper = (38, 255, 255)
+            rt.detector.min_circularity = 0.55
+            rt.detector.min_solidity = 0.72
+            rt.detector.min_area_px = 180.0
             rt.detector.confirm_frames = 3
             rt.detector.reset_tracks()
-            rt._log_event("detector", "Reset yellow ball detector to high-precision defaults")
+            rt._log_event("detector", "Reset yellow ball detector to reference defaults")
         else:
             h_min = req.h_min if req.h_min is not None else rt.detector.hsv_lower[0]
             s_min = req.s_min if req.s_min is not None else rt.detector.hsv_lower[1]

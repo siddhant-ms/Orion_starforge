@@ -10,25 +10,26 @@ class YellowDetectorConfig:
     """Tuned daylight / indoor Pi Cam 3 Wide yellow ball HSV + shape filter config."""
 
     pipeline_name: str = "daylight-yellow-hsv"
-    # OpenCV HSV bounds (H: 0-179, S: 0-255, V: 0-255) — tuned for Pi Cam 3 Wide Sycc + daylight/LED
-    hsv_lower: tuple[int, int, int] = (16, 75, 75)
-    hsv_upper: tuple[int, int, int] = (40, 255, 255)
+    # OpenCV HSV bounds (H: 0-179, S: 0-255, V: 0-255) — reference (16, 75, 75)-(38, 255, 255)
+    # with S_min=78 to reject muted beige/skin tones while keeping vivid yellow balls crisp.
+    hsv_lower: tuple[int, int, int] = (16, 78, 75)
+    hsv_upper: tuple[int, int, int] = (38, 255, 255)
 
-    blur_kernel: int = 5
+    blur_kernel: int = 0
     morph_kernel: int = 5
 
-    # Area / radius limits (supports 3-inch yellow ball from ~0.2m to ~3.5m @ 1280x720)
-    min_area_px: float = 120.0
-    min_radius_px: float = 6.0
+    # Area / radius limits (supports 3-inch yellow ball from ~0.2m to ~3.0m @ 1280x720)
+    min_area_px: float = 180.0
+    min_radius_px: float = 8.0
     max_radius_px: float = 340.0
 
-    # Strict circular shape filters (accepts Pi Cam balls, rejects rects/ellipses/irregular polygons)
-    min_circularity: float = 0.65
-    min_solidity: float = 0.85
-    min_extent: float = 0.65
-    max_extent: float = 0.89
-    min_fill_ratio: float = 0.66
-    min_aspect_ratio: float = 0.70
+    # Reference-inspired circular shape filters (accepts glared/shadowed balls, rejects rects/polygons)
+    min_circularity: float = 0.55
+    min_solidity: float = 0.72
+    min_extent: float = 0.50
+    max_extent: float = 0.90
+    min_fill_ratio: float = 0.50
+    min_aspect_ratio: float = 0.55
 
     # Persistent entity tracker
     max_track_distance_px: float = 140.0
@@ -60,8 +61,8 @@ class ProvisionalConfig:
     # Boundary-exit & margin-tracking gimbal triggers
     boundary_margin_x: float = 0.16   # outer 16% left/right triggers proactive pan
     boundary_margin_y: float = 0.16   # outer 16% top/bottom triggers proactive tilt
-    pan_limits_deg: tuple[float, float] = (-80.0, 80.0)
-    tilt_limits_deg: tuple[float, float] = (-45.0, 45.0)
+    pan_limits_deg: tuple[float, float] = (-90.0, 90.0)
+    tilt_limits_deg: tuple[float, float] = (-90.0, 90.0)
     deadband_deg: float = 2.0
     kp_pan: float = 0.45
     kd_pan: float = 0.06
@@ -73,7 +74,7 @@ class ProvisionalConfig:
     exit_pursuit_max_steps: int = 3
     exit_pursuit_interval_s: float = 0.28
     servo_max_hz: float = 20.0
-    invert_pan: bool = False
+    invert_pan: bool = True
     invert_tilt: bool = False
 
     # Depth clamping for outlier rejection

@@ -52,6 +52,12 @@ function run {
         "tracker_autolock" {
             & $script:VenvPy (Join-Path $script:TaurusRoot "backend\gesture_ball_tracker.py") --pi-host $script:PiHost --auto-lock
         }
+        "stable_tracker" {
+            & $script:VenvPy (Join-Path $script:TaurusRoot "backend\stable_ball_tracker.py") --pi-host $script:PiHost
+        }
+        "sync_tilt_test" {
+            & $script:VenvPy (Join-Path $script:TaurusRoot "scripts\pi_ctl.py") sync-tilt-test
+        }
         "cam_n_pantilt" {
             Write-Host "=== [1/3] Ensuring Pi Camera + GPIO 12/13 Servos are running ===" -ForegroundColor Cyan
             _EnsurePiRunning
@@ -108,8 +114,7 @@ function run {
             & $script:VenvPy (Join-Path $script:TaurusRoot "scripts\pi_ctl.py") center
         }
         "tests" {
-            & $script:VenvPy (Join-Path $script:TaurusRoot "tests\test_yellow_detector.py") -v
-            & $script:VenvPy (Join-Path $script:TaurusRoot "tests\test_boundary_tracker.py") -v
+            & $script:VenvPy -m unittest discover -s (Join-Path $script:TaurusRoot "tests") -v
         }
         "status" {
             Write-Host "=== Raspberry Pi Status ===" -ForegroundColor Cyan
@@ -128,6 +133,8 @@ Taurus CLI Commands (run <target> | stop <target>):
   run pi_node           Sync & start Raspberry Pi camera + GPIO 12/13 servo node
   run pi_mock           Sync & start Raspberry Pi camera with mock servo backend (no motor motion)
   run tracker           Run Live Pi Yellow Ball + Hand Gesture Lock + Boundary-Exit Tracker
+  run stable_tracker    Run Stable 5-State Lock-First Ball Tracker (IDLE/LOCKING/LOCKED/FOLLOWING/RETURNING)
+  run sync_tilt_test    Upload manual GPIO13 tilt test script to Raspberry Pi
   run tracker_autolock  Run Live Pi Yellow Ball + Boundary-Exit Tracker in hands-free Auto-Lock mode
   run dashboard         Run 3D FPV + Live Feed Web Dashboard (http://127.0.0.1:8001)
   run dashboard_mock    Run 3D FPV Web Dashboard with synthetic moving yellow balls

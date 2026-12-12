@@ -31,9 +31,9 @@ from picamera2 import Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 
-# ── Proven camera defaults (preserved from live feed testing) ────────────────
+# ── Proven camera defaults (1280x720 @ 30 FPS) ───────────────────────────────
 WIDTH, HEIGHT = 1280, 720
-FPS = 24
+FPS = 30
 BITRATE = 9_000_000          # try 12_000_000 to 30_000_000
 PORT = 7123
 SERVO_PORT = 7124
@@ -101,8 +101,15 @@ class ServoGimbalDriver:
         tilt_limits: tuple[float, float] = (-90.0, 90.0),
         min_pulse_ms: float = 0.5,
         max_pulse_ms: float = 2.5,
-        slew_deg_per_sec: float = 120.0,
-        detach_idle_s: float = 0.40,
+        slew_deg_per_sec: float = 90.0,
+        max_accel_deg_s2: float = 240.0,
+        detach_idle_s: float = 0.25,
+        detach_pan_idle: bool = True,
+        detach_tilt_idle: bool = True,
+        home_pan_deg: float = 0.0,
+        home_tilt_deg: float = 0.0,
+        invert_pan: bool = False,
+        invert_tilt: bool = False,
         deadband_deg: float = 0.6,
         one_servo_at_a_time: bool = True,
     ) -> None:
@@ -110,18 +117,29 @@ class ServoGimbalDriver:
         self.pwm_driver = "none"
         self.pan_pin = pan_pin
         self.tilt_pin = tilt_pin
+        self.min_pulse_ms = float(min_pulse_ms)
+        self.max_pulse_ms = float(max_pulse_ms)
         self.pan_limits = (float(pan_limits[0]), float(pan_limits[1]))
         self.tilt_limits = (float(tilt_limits[0]), float(tilt_limits[1]))
         self.slew_deg_per_sec = max(25.0, min(260.0, float(slew_deg_per_sec)))
+        self.max_accel_deg_s2 = max(40.0, min(1200.0, float(max_accel_deg_s2)))
         self.detach_idle_s = max(0.0, float(detach_idle_s))
+        self.detach_pan_idle = bool(detach_pan_idle)
+        self.detach_tilt_idle = bool(detach_tilt_idle)
+        self.home_pan_deg = self._clamp(home_pan_deg, self.pan_limits)
+        self.home_tilt_deg = self._clamp(home_tilt_deg, self.tilt_limits)
+        self.invert_pan = bool(invert_pan)
+        self.invert_tilt = bool(invert_tilt)
         self.deadband_deg = max(0.2, float(deadband_deg))
         self.one_servo_at_a_time = bool(one_servo_at_a_time)
 
-        # Logical angles (0, 0 = calibrated center) and hardware trim offsets
-        self.pan_deg = 0.0
-        self.tilt_deg = 0.0
-        self.target_pan_deg = 0.0
-        self.target_tilt_deg = 0.0
+        # Logical angles (home pose on boot) and hardware trim offsets
+        self.pan_deg = self.home_pan_deg
+        self.tilt_deg = self.home_tilt_deg
+        self.target_pan_deg = self.home_pan_deg
+        self.target_tilt_deg = self.home_tilt_deg
+        self._pan_vel_deg_s = 0.0
+        self._tilt_vel_deg_s = 0.0
         self.pan_offset_deg = 0.0
         self.tilt_offset_deg = 0.0
 
@@ -141,56 +159,87 @@ class ServoGimbalDriver:
         self._tilt_hw = None
         self._kit = None
 
-        if backend == "gpio":
+        if backend in ("hwpwm", "gpio"):
+            # 1. Prefer Linux kernel HARDWARE PWM (50 Hz on GPIO12=ch0, GPIO13=ch1) via rpi-hardware-pwm:
+            #    immune to Wi-Fi/CPU scheduling jitter!
+            hwpwm_ok = False
             try:
-                from gpiozero import AngularServo
+                from pathlib import Path
+                from rpi_hardware_pwm import HardwarePWM
 
-                factory = None
-                try:
-                    from gpiozero.pins.pigpio import PiGPIOFactory
+                pwm_chip = 0 if Path("/sys/class/pwm/pwmchip0").exists() else 2
+                if Path(f"/sys/class/pwm/pwmchip{pwm_chip}").exists():
+                    # Ensure GPIO12 (PWM0_0) & GPIO13 (PWM0_1) are actually muxed to Alt0 (a0).
+                    # A typo like 'pin2=13,func=4' in config.txt leaves GPIO13 in Alt5 (SCL5),
+                    # silently blocking all tilt pulses unless explicitly switched to a0.
+                    try:
+                        import subprocess
 
-                    factory = PiGPIOFactory()
-                    self.pwm_driver = "pigpio-dma"
-                except Exception:
-                    from gpiozero.pins.lgpio import LGPIOFactory
-
-                    factory = LGPIOFactory()
-                    self.pwm_driver = "lgpio"
-
-                self._pan_hw = AngularServo(
-                    pan_pin,
-                    initial_angle=None,
-                    min_angle=-90.0,
-                    max_angle=90.0,
-                    min_pulse_width=min_pulse_ms / 1000.0,
-                    max_pulse_width=max_pulse_ms / 1000.0,
-                    pin_factory=factory,
-                )
-                self._tilt_hw = AngularServo(
-                    tilt_pin,
-                    initial_angle=None,
-                    min_angle=-90.0,
-                    max_angle=90.0,
-                    min_pulse_width=min_pulse_ms / 1000.0,
-                    max_pulse_width=max_pulse_ms / 1000.0,
-                    pin_factory=factory,
-                )
-                # Center smoothly once on boot, then let _slew_loop auto-detach
-                self._apply_pan(0.0)
-                time.sleep(0.18)
-                self._detach_pan()
-                self._apply_tilt(0.0)
-                time.sleep(0.18)
-                self._detach_tilt()
-                print(
-                    f"[Servo] GPIO backend active (driver={self.pwm_driver}, pan=BCM{pan_pin}/pin32, "
-                    f"tilt=BCM{tilt_pin}/pin33, limits pan={self.pan_limits} tilt={self.tilt_limits})",
-                    flush=True,
-                )
+                        if pan_pin in (12, 13):
+                            subprocess.run(["pinctrl", "set", str(pan_pin), "a0"], check=False, timeout=2)
+                        if tilt_pin in (12, 13):
+                            subprocess.run(["pinctrl", "set", str(tilt_pin), "a0"], check=False, timeout=2)
+                    except Exception:
+                        pass
+                    self._pan_hw = HardwarePWM(pwm_channel=0, hz=50, chip=pwm_chip)
+                    self._tilt_hw = HardwarePWM(pwm_channel=1, hz=50, chip=pwm_chip)
+                    self.backend = "hwpwm"
+                    self.pwm_driver = f"hw-pwm-50hz-chip{pwm_chip}"
+                    hwpwm_ok = True
+                    # Start completely silent with ZERO PWM pulses until an explicit move arrives!
+                    print(
+                        f"[Servo] HARDWARE PWM active ({self.pwm_driver}, pan=GPIO12/ch0, tilt=GPIO13/ch1, "
+                        f"50Hz, idle_detach pan={self.detach_pan_idle} tilt={self.detach_tilt_idle})",
+                        flush=True,
+                    )
             except Exception as exc:
-                print(f"[Servo] GPIO init failed ({exc}); falling back to mock", flush=True)
-                self.backend = "mock"
-                self.pwm_driver = "mock"
+                print(f"[Servo] Hardware PWM unavailable ({exc}); falling back to gpiozero", flush=True)
+
+            if not hwpwm_ok:
+                try:
+                    from gpiozero import AngularServo
+
+                    factory = None
+                    try:
+                        from gpiozero.pins.pigpio import PiGPIOFactory
+
+                        factory = PiGPIOFactory()
+                        self.pwm_driver = "pigpio-dma"
+                    except Exception:
+                        from gpiozero.pins.lgpio import LGPIOFactory
+
+                        factory = LGPIOFactory()
+                        self.pwm_driver = "lgpio"
+
+                    self._pan_hw = AngularServo(
+                        pan_pin,
+                        initial_angle=None,
+                        min_angle=-90.0,
+                        max_angle=90.0,
+                        min_pulse_width=min_pulse_ms / 1000.0,
+                        max_pulse_width=max_pulse_ms / 1000.0,
+                        pin_factory=factory,
+                    )
+                    self._tilt_hw = AngularServo(
+                        tilt_pin,
+                        initial_angle=None,
+                        min_angle=-90.0,
+                        max_angle=90.0,
+                        min_pulse_width=min_pulse_ms / 1000.0,
+                        max_pulse_width=max_pulse_ms / 1000.0,
+                        pin_factory=factory,
+                    )
+                    self.backend = "gpio"
+                    # Stay completely silent (initial_angle=None -> ZERO pulses) until an explicit move arrives!
+                    print(
+                        f"[Servo] GPIO backend active (driver={self.pwm_driver}, pan=BCM{pan_pin}/pin32, "
+                        f"tilt=BCM{tilt_pin}/pin33, limits pan={self.pan_limits} tilt={self.tilt_limits})",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[Servo] GPIO init failed ({exc}); falling back to mock", flush=True)
+                    self.backend = "mock"
+                    self.pwm_driver = "mock"
         elif backend == "pca9685":
             from adafruit_servokit import ServoKit
 
@@ -212,12 +261,26 @@ class ServoGimbalDriver:
     def _clamp(self, value: float, limits: tuple[float, float]) -> float:
         return max(limits[0], min(limits[1], float(value)))
 
-    def _hw_angle(self, logical_deg: float, offset_deg: float) -> float:
-        return max(-90.0, min(90.0, float(logical_deg) + float(offset_deg)))
+    def _hw_angle(self, logical_deg: float, offset_deg: float, invert: bool = False) -> float:
+        signed = -float(logical_deg) if invert else float(logical_deg)
+        return max(-90.0, min(90.0, signed + float(offset_deg)))
+
+    def _angle_to_duty_pct(self, hw_deg: float) -> float:
+        """Convert servo angle (-90..+90 deg) to 50 Hz (20 ms period) hardware PWM duty cycle (%)."""
+        frac = (max(-90.0, min(90.0, hw_deg)) + 90.0) / 180.0
+        pulse_ms = self.min_pulse_ms + frac * (self.max_pulse_ms - self.min_pulse_ms)
+        return (pulse_ms / 20.0) * 100.0
 
     def _apply_pan(self, pan_deg: float) -> None:
-        hw = self._hw_angle(pan_deg, self.pan_offset_deg)
-        if self.backend == "gpio" and self._pan_hw is not None:
+        hw = self._hw_angle(pan_deg, self.pan_offset_deg, self.invert_pan)
+        if self.backend == "hwpwm" and self._pan_hw is not None:
+            duty = self._angle_to_duty_pct(hw)
+            if not self._pan_attached:
+                self._pan_hw.start(duty)
+                self._pan_attached = True
+            else:
+                self._pan_hw.change_duty_cycle(duty)
+        elif self.backend == "gpio" and self._pan_hw is not None:
             self._pan_hw.angle = hw
             self._pan_attached = True
         elif self.backend == "pca9685" and self._pan_hw is not None:
@@ -225,8 +288,15 @@ class ServoGimbalDriver:
             self._pan_attached = True
 
     def _apply_tilt(self, tilt_deg: float) -> None:
-        hw = self._hw_angle(tilt_deg, self.tilt_offset_deg)
-        if self.backend == "gpio" and self._tilt_hw is not None:
+        hw = self._hw_angle(tilt_deg, self.tilt_offset_deg, self.invert_tilt)
+        if self.backend == "hwpwm" and self._tilt_hw is not None:
+            duty = self._angle_to_duty_pct(hw)
+            if not self._tilt_attached:
+                self._tilt_hw.start(duty)
+                self._tilt_attached = True
+            else:
+                self._tilt_hw.change_duty_cycle(duty)
+        elif self.backend == "gpio" and self._tilt_hw is not None:
             self._tilt_hw.angle = hw
             self._tilt_attached = True
         elif self.backend == "pca9685" and self._tilt_hw is not None:
@@ -234,78 +304,160 @@ class ServoGimbalDriver:
             self._tilt_attached = True
 
     def _detach_pan(self) -> None:
-        if self.backend == "gpio" and self._pan_attached and self._pan_hw is not None:
-            self._pan_hw.value = None
+        if self.backend == "hwpwm" and self._pan_hw is not None:
+            if self._pan_attached:
+                self._pan_hw.stop()
+            self._pan_attached = False
+        elif self.backend == "gpio" and self._pan_hw is not None:
+            if hasattr(self._pan_hw, "detach"):
+                self._pan_hw.detach()
+            else:
+                self._pan_hw.value = None
             self._pan_attached = False
 
     def _detach_tilt(self) -> None:
-        if self.backend == "gpio" and self._tilt_attached and self._tilt_hw is not None:
-            self._tilt_hw.value = None
+        if self.backend == "hwpwm" and self._tilt_hw is not None:
+            if self._tilt_attached:
+                self._tilt_hw.stop()
+            self._tilt_attached = False
+        elif self.backend == "gpio" and self._tilt_hw is not None:
+            if hasattr(self._tilt_hw, "detach"):
+                self._tilt_hw.detach()
+            else:
+                self._tilt_hw.value = None
             self._tilt_attached = False
 
     def _detach_hardware(self) -> None:
         self._detach_pan()
         self._detach_tilt()
 
+    def _step_axis_trapezoidal(
+        self,
+        cur: float,
+        target: float,
+        vel: float,
+        limits: tuple[float, float],
+        dt: float,
+    ) -> tuple[float, float]:
+        """Advance one axis with bounded max speed and max acceleration (trapezoidal profile)."""
+        err = target - cur
+        dist = abs(err)
+        if dist < self.deadband_deg:
+            return target, 0.0
+        direction = 1.0 if err > 0.0 else -1.0
+        max_v = self.slew_deg_per_sec
+        max_a = self.max_accel_deg_s2
+        # Braking speed limit so we decelerate smoothly without overshoot
+        brake_v = (2.0 * max_a * dist) ** 0.5
+        desired_v = direction * min(max_v, brake_v)
+        dv = desired_v - vel
+        max_dv = max_a * dt
+        new_vel = vel + max(-max_dv, min(max_dv, dv))
+        step = new_vel * dt
+        if abs(step) >= dist and (step * err) > 0.0:
+            return self._clamp(target, limits), 0.0
+        new_pos = self._clamp(cur + step, limits)
+        if abs(target - new_pos) < self.deadband_deg:
+            return self._clamp(target, limits), 0.0
+        return new_pos, new_vel
+
     def _slew_loop(self) -> None:
-        """~33 Hz smooth per-axis slew loop: drives ONLY the moving axis and detaches immediately when idle."""
+        """~33 Hz speed- & accel-limited slew loop: one servo at a time + configurable idle detach.
+
+        Guarded with try/except so a transient GPIO error can never kill the loop and leave
+        a servo stuck in one position.
+        """
         dt = 0.03
         while not self._stop_event.is_set():
             time.sleep(dt)
             now_m = time.monotonic()
-            with self._lock:
-                if self._force_center:
-                    self._force_center = False
-                    self._apply_pan(self.pan_deg)
-                    self._pan_last_move_ts = now_m
-                    self._apply_tilt(self.tilt_deg)
-                    self._tilt_last_move_ts = now_m
+            try:
+                with self._lock:
+                    # Keep targets strictly inside current limits so an axis can never starve the other
+                    self.target_pan_deg = self._clamp(self.target_pan_deg, self.pan_limits)
+                    self.target_tilt_deg = self._clamp(self.target_tilt_deg, self.tilt_limits)
 
-                max_step = max(1.0, self.slew_deg_per_sec * dt)
-                dp = self.target_pan_deg - self.pan_deg
-                dtilt = self.target_tilt_deg - self.tilt_deg
-                pan_needs_move = abs(dp) >= self.deadband_deg
-                tilt_needs_move = abs(dtilt) >= self.deadband_deg
+                    dp = self.target_pan_deg - self.pan_deg
+                    dtilt = self.target_tilt_deg - self.tilt_deg
+                    pan_needs_move = abs(dp) >= self.deadband_deg
+                    tilt_needs_move = abs(dtilt) >= self.deadband_deg
 
-                if pan_needs_move or tilt_needs_move:
-                    if self.one_servo_at_a_time:
-                        if pan_needs_move and (not tilt_needs_move or abs(dp) >= abs(dtilt)):
+                    if self._force_center and not pan_needs_move and not tilt_needs_move:
+                        # Already logically at target pose — re-pulse BOTH axes so a servo
+                        # that booted or drifted off-center physically moves back to home.
+                        self._force_center = False
+                        if self.one_servo_at_a_time:
                             self._detach_tilt()
-                            step_p = max(-max_step, min(max_step, dp))
-                            self.pan_deg = self._clamp(self.pan_deg + step_p, self.pan_limits)
-                            if abs(self.target_pan_deg - self.pan_deg) < self.deadband_deg:
-                                self.pan_deg = self.target_pan_deg
                             self._apply_pan(self.pan_deg)
                             self._pan_last_move_ts = now_m
-                        elif tilt_needs_move:
-                            self._detach_pan()
-                            step_t = max(-max_step, min(max_step, dtilt))
-                            self.tilt_deg = self._clamp(self.tilt_deg + step_t, self.tilt_limits)
-                            if abs(self.target_tilt_deg - self.tilt_deg) < self.deadband_deg:
-                                self.tilt_deg = self.target_tilt_deg
+                            time.sleep(0.18)
+                            if self.detach_pan_idle:
+                                self._detach_pan()
                             self._apply_tilt(self.tilt_deg)
-                            self._tilt_last_move_ts = now_m
-                    else:
-                        if pan_needs_move:
-                            step_p = max(-max_step, min(max_step, dp))
-                            self.pan_deg = self._clamp(self.pan_deg + step_p, self.pan_limits)
-                            if abs(self.target_pan_deg - self.pan_deg) < self.deadband_deg:
-                                self.pan_deg = self.target_pan_deg
+                            self._tilt_last_move_ts = time.monotonic()
+                        else:
                             self._apply_pan(self.pan_deg)
                             self._pan_last_move_ts = now_m
-                        if tilt_needs_move:
-                            step_t = max(-max_step, min(max_step, dtilt))
-                            self.tilt_deg = self._clamp(self.tilt_deg + step_t, self.tilt_limits)
-                            if abs(self.target_tilt_deg - self.tilt_deg) < self.deadband_deg:
-                                self.tilt_deg = self.target_tilt_deg
                             self._apply_tilt(self.tilt_deg)
                             self._tilt_last_move_ts = now_m
 
-                if self.detach_idle_s > 0:
-                    if not pan_needs_move and self._pan_attached and (now_m - self._pan_last_move_ts) >= self.detach_idle_s:
-                        self._detach_pan()
-                    if not tilt_needs_move and self._tilt_attached and (now_m - self._tilt_last_move_ts) >= self.detach_idle_s:
-                        self._detach_tilt()
+                    if not pan_needs_move:
+                        self._pan_vel_deg_s = 0.0
+                    if not tilt_needs_move:
+                        self._tilt_vel_deg_s = 0.0
+
+                    if pan_needs_move or tilt_needs_move:
+                        self._force_center = False
+                        if self.one_servo_at_a_time:
+                            if pan_needs_move and (not tilt_needs_move or abs(dp) >= abs(dtilt)):
+                                if self.detach_tilt_idle:
+                                    self._detach_tilt()
+                                self._tilt_vel_deg_s = 0.0
+                                self.pan_deg, self._pan_vel_deg_s = self._step_axis_trapezoidal(
+                                    self.pan_deg, self.target_pan_deg, self._pan_vel_deg_s, self.pan_limits, dt
+                                )
+                                self._apply_pan(self.pan_deg)
+                                self._pan_last_move_ts = now_m
+                            elif tilt_needs_move:
+                                if self.detach_pan_idle:
+                                    self._detach_pan()
+                                self._pan_vel_deg_s = 0.0
+                                self.tilt_deg, self._tilt_vel_deg_s = self._step_axis_trapezoidal(
+                                    self.tilt_deg, self.target_tilt_deg, self._tilt_vel_deg_s, self.tilt_limits, dt
+                                )
+                                self._apply_tilt(self.tilt_deg)
+                                self._tilt_last_move_ts = now_m
+                        else:
+                            if pan_needs_move:
+                                self.pan_deg, self._pan_vel_deg_s = self._step_axis_trapezoidal(
+                                    self.pan_deg, self.target_pan_deg, self._pan_vel_deg_s, self.pan_limits, dt
+                                )
+                                self._apply_pan(self.pan_deg)
+                                self._pan_last_move_ts = now_m
+                            if tilt_needs_move:
+                                self.tilt_deg, self._tilt_vel_deg_s = self._step_axis_trapezoidal(
+                                    self.tilt_deg, self.target_tilt_deg, self._tilt_vel_deg_s, self.tilt_limits, dt
+                                )
+                                self._apply_tilt(self.tilt_deg)
+                                self._tilt_last_move_ts = now_m
+
+                    if self.detach_idle_s > 0:
+                        if (
+                            self.detach_pan_idle
+                            and not pan_needs_move
+                            and self._pan_attached
+                            and (now_m - self._pan_last_move_ts) >= self.detach_idle_s
+                        ):
+                            self._detach_pan()
+                        if (
+                            self.detach_tilt_idle
+                            and not tilt_needs_move
+                            and self._tilt_attached
+                            and (now_m - self._tilt_last_move_ts) >= self.detach_idle_s
+                        ):
+                            self._detach_tilt()
+            except Exception as exc:
+                print(f"[Servo:{self.backend}] Slew loop recovered from error: {exc}", flush=True)
 
     def current_angles(self) -> tuple[float, float]:
         with self._lock:
@@ -355,14 +507,32 @@ class ServoGimbalDriver:
                     self.tilt_limits = (max(-90.0, min(-5.0, lo)), min(90.0, max(5.0, hi)))
                 if "slew_deg_per_sec" in payload:
                     self.slew_deg_per_sec = max(25.0, min(260.0, float(payload["slew_deg_per_sec"])))
+                if "max_accel_deg_s2" in payload:
+                    self.max_accel_deg_s2 = max(40.0, min(1200.0, float(payload["max_accel_deg_s2"])))
+                if "home_pan_deg" in payload:
+                    self.home_pan_deg = self._clamp(float(payload["home_pan_deg"]), self.pan_limits)
+                if "home_tilt_deg" in payload:
+                    self.home_tilt_deg = self._clamp(float(payload["home_tilt_deg"]), self.tilt_limits)
+                if "detach_pan_idle" in payload:
+                    self.detach_pan_idle = bool(payload["detach_pan_idle"])
+                if "detach_tilt_idle" in payload:
+                    self.detach_tilt_idle = bool(payload["detach_tilt_idle"])
+                if "detach_idle_s" in payload:
+                    self.detach_idle_s = max(0.0, float(payload["detach_idle_s"]))
+                if "one_servo_at_a_time" in payload:
+                    self.one_servo_at_a_time = bool(payload["one_servo_at_a_time"])
+                if "invert_pan" in payload:
+                    self.invert_pan = bool(payload["invert_pan"])
+                if "invert_tilt" in payload:
+                    self.invert_tilt = bool(payload["invert_tilt"])
                 self.target_pan_deg = self._clamp(self.target_pan_deg, self.pan_limits)
                 self.target_tilt_deg = self._clamp(self.target_tilt_deg, self.tilt_limits)
                 return self._state_unlocked(now)
 
             zone = payload.get("zone")
-            if cmd_type == "center":
-                new_pan, new_tilt = 0.0, 0.0
-                self.last_zone = "CENTER"
+            if cmd_type in ("center", "home"):
+                new_pan, new_tilt = self.home_pan_deg, self.home_tilt_deg
+                self.last_zone = "HOME" if cmd_type == "home" else "CENTER"
                 self._force_center = True
             elif cmd_type in ("delta", "boundary_trigger"):
                 d_pan = float(payload.get("d_pan_deg", 0.0))
@@ -387,7 +557,7 @@ class ServoGimbalDriver:
             changed = (
                 abs(new_pan - self.target_pan_deg) >= 0.4
                 or abs(new_tilt - self.target_tilt_deg) >= 0.4
-                or cmd_type == "center"
+                or cmd_type in ("center", "home")
             )
             if not changed:
                 return self._state_unlocked(now)
@@ -427,7 +597,14 @@ class ServoGimbalDriver:
             "tilt_offset_deg": round(self.tilt_offset_deg, 2),
             "pan_limits": list(self.pan_limits),
             "tilt_limits": list(self.tilt_limits),
+            "home_pan_deg": round(self.home_pan_deg, 2),
+            "home_tilt_deg": round(self.home_tilt_deg, 2),
             "slew_deg_per_sec": round(self.slew_deg_per_sec, 1),
+            "max_accel_deg_s2": round(self.max_accel_deg_s2, 1),
+            "detach_pan_idle": self.detach_pan_idle,
+            "detach_tilt_idle": self.detach_tilt_idle,
+            "invert_pan": self.invert_pan,
+            "invert_tilt": self.invert_tilt,
             "pan_attached": self._pan_attached,
             "tilt_attached": self._tilt_attached,
             "last_zone": self.last_zone,
@@ -440,8 +617,8 @@ class ServoGimbalDriver:
         self._stop_event.set()
         self._slew_thread.join(timeout=1.0)
         with self._lock:
+            self._detach_hardware()
             if self.backend == "gpio":
-                self._detach_hardware()
                 if self._pan_hw is not None:
                     self._pan_hw.close()
                 if self._tilt_hw is not None:
@@ -627,7 +804,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--servo-port", type=int, default=SERVO_PORT)
     parser.add_argument("--focus", default=str(FOCUS), help='"once", "continuous", or dioptres float')
     parser.add_argument("--lock-colour", action="store_true", default=LOCK_COLOUR)
-    parser.add_argument("--servo-backend", choices=["gpio", "mock", "pca9685"], default="gpio")
+    parser.add_argument("--servo-backend", choices=["hwpwm", "gpio", "mock", "pca9685"], default="hwpwm")
     parser.add_argument("--pan-pin", type=int, default=DEFAULT_PAN_PIN)
     parser.add_argument("--tilt-pin", type=int, default=DEFAULT_TILT_PIN)
     parser.add_argument("--pan-ch", type=int, default=0)
@@ -636,8 +813,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pan-max", type=float, default=90.0)
     parser.add_argument("--tilt-min", type=float, default=-90.0)
     parser.add_argument("--tilt-max", type=float, default=90.0)
-    parser.add_argument("--slew-rate", type=float, default=120.0, help="Max servo speed (deg/s)")
-    parser.add_argument("--detach-idle", type=float, default=0.40, help="Seconds after settle before PWM detach")
+    parser.add_argument("--invert-pan", action="store_true", default=False)
+    parser.add_argument("--invert-tilt", action="store_true", default=False)
+    parser.add_argument("--slew-rate", type=float, default=90.0, help="Max servo speed (deg/s)")
+    parser.add_argument("--max-accel", type=float, default=240.0, help="Max servo acceleration (deg/s^2)")
+    parser.add_argument("--detach-idle", type=float, default=0.25, help="Seconds after settle before PWM detach")
+    parser.add_argument("--home-pan", type=float, default=0.0, help="Home pan angle (deg)")
+    parser.add_argument("--home-tilt", type=float, default=0.0, help="Home tilt angle (deg)")
+    parser.add_argument(
+        "--detach-pan-idle",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Detach pan servo PWM when idle (default: True)",
+    )
+    parser.add_argument(
+        "--detach-tilt-idle",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Detach tilt servo PWM when idle (default: True — prevents software PWM jitter)",
+    )
     parser.add_argument(
         "--no-rotate-180",
         dest="rotate_180",
@@ -664,7 +858,14 @@ def main() -> None:
         pan_limits=(args.pan_min, args.pan_max),
         tilt_limits=(args.tilt_min, args.tilt_max),
         slew_deg_per_sec=args.slew_rate,
+        max_accel_deg_s2=args.max_accel,
         detach_idle_s=args.detach_idle,
+        detach_pan_idle=args.detach_pan_idle,
+        detach_tilt_idle=args.detach_tilt_idle,
+        home_pan_deg=args.home_pan,
+        home_tilt_deg=args.home_tilt,
+        invert_pan=args.invert_pan,
+        invert_tilt=args.invert_tilt,
     )
 
     picam2 = Picamera2()

@@ -104,6 +104,35 @@ class YellowBallDetectorTests(unittest.TestCase):
         detections = self.detector.detect(image, timestamp_seconds=5.75)
         self.assertEqual(detections, [])
 
+    def test_yellow_square_and_dark_shadow_are_rejected(self) -> None:
+        image = np.zeros((240, 320, 3), dtype=np.uint8)
+        cv2.rectangle(image, (40, 60), (140, 160), (0, 240, 245), -1)  # yellow square sticky note
+        cv2.circle(image, (240, 120), 30, (18, 45, 55), -1)  # dark brown shadow circle (V < 75)
+        detections = self.detector.detect(image, timestamp_seconds=5.8)
+        self.assertEqual(detections, [])
+
+    def test_real_world_glared_and_motion_blurred_yellow_balls_are_detected(self) -> None:
+        # Ball with specular glare notch at the edge (circularity ~0.62, previously dropped at 0.65)
+        glare_img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
+        cv2.circle(glare_img, (240, 160), 40, (0, 235, 245), -1)
+        cv2.circle(glare_img, (265, 145), 14, (240, 245, 250), -1)
+        glare_dets = self.detector.detect(glare_img, timestamp_seconds=5.85)
+        self.assertEqual(len(glare_dets), 1)
+        self.assertAlmostEqual(glare_dets[0].center_x, 240.0, delta=4.0)
+        self.assertAlmostEqual(glare_dets[0].center_y, 160.0, delta=4.0)
+
+        # Slightly motion-blurred yellow ball (1.4x horizontal stretch)
+        blur_img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
+        cv2.ellipse(blur_img, (240, 160), (48, 34), 0, 0, 360, (0, 235, 245), -1)
+        blur_dets = self.detector.detect(blur_img, timestamp_seconds=5.9)
+        self.assertEqual(len(blur_dets), 1)
+
+        # Small distant yellow ball (r=10 px)
+        small_img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
+        cv2.circle(small_img, (120, 100), 10, (0, 240, 250), -1)
+        small_dets = self.detector.detect(small_img, timestamp_seconds=5.95)
+        self.assertEqual(len(small_dets), 1)
+
     def test_empty_or_malformed_images_are_handled_safely(self) -> None:
         cases = (
             np.empty((0, 0, 3), dtype=np.uint8),

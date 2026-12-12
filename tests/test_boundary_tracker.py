@@ -14,6 +14,8 @@ from taurus.tracking.boundary_tracker import BoundaryPanTiltController, classify
 class BoundaryTrackerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = provisional_config()
+        self.cfg.invert_pan = False
+        self.cfg.invert_tilt = False
         self.ctrl = BoundaryPanTiltController(config=self.cfg, sender=None)
 
     def test_zone_classification_corners_and_edges(self) -> None:

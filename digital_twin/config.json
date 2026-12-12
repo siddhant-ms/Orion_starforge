@@ -6,14 +6,14 @@
     "color_hex": "#ffe600",
     "detector": {
       "type": "hsv_ball",
-      "hsv_lower": [16, 75, 75],
-      "hsv_upper": [40, 255, 255],
-      "min_circularity": 0.65,
-      "min_solidity": 0.85,
-      "min_extent": 0.65,
-      "max_extent": 0.89,
-      "min_fill_ratio": 0.66,
-      "min_aspect_ratio": 0.70
+      "hsv_lower": [16, 78, 75],
+      "hsv_upper": [38, 255, 255],
+      "min_circularity": 0.55,
+      "min_solidity": 0.72,
+      "min_extent": 0.50,
+      "max_extent": 0.90,
+      "min_fill_ratio": 0.50,
+      "min_aspect_ratio": 0.55
     }
   },
   "camera": {

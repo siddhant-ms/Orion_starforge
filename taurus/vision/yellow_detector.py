@@ -1,4 +1,4 @@
-"""Strict daylight/Pi-Cam HSV + shape yellow ball detector with persistent entity IDs."""
+"""Fast, reference-inspired HSV + shape yellow ball detector with persistent entity IDs."""
 
 from __future__ import annotations
 
@@ -9,6 +9,176 @@ import cv2
 import numpy as np
 
 from taurus.config import ProvisionalConfig, YellowDetectorConfig, provisional_config
+
+# Reference yellow ball HSV bounds (OpenCV H: 0-179, S: 0-255, V: 0-255).
+# Matches reference (16, 75, 75)-(38, 255, 255) with S_min=78 to reject muted beige/skin tones.
+YELLOW_HSV_LOWER: tuple[int, int, int] = (16, 78, 75)
+YELLOW_HSV_UPPER: tuple[int, int, int] = (38, 255, 255)
+BALL_COLOR_RANGES: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {
+    "YELLOW": [
+        (
+            np.array(YELLOW_HSV_LOWER, dtype=np.uint8),
+            np.array(YELLOW_HSV_UPPER, dtype=np.uint8),
+        )
+    ]
+}
+
+
+def build_yellow_mask(
+    frame: np.ndarray,
+    hsv_lower: tuple[int, int, int] = YELLOW_HSV_LOWER,
+    hsv_upper: tuple[int, int, int] = YELLOW_HSV_UPPER,
+    *,
+    morph_kernel: np.ndarray | None = None,
+    blur_kernel: int = 0,
+) -> np.ndarray:
+    """Segment yellow regions using direct HSV thresholding + single-pass open/close morphology."""
+    src = frame
+    if blur_kernel >= 3:
+        k = int(blur_kernel) | 1
+        src = cv2.GaussianBlur(frame, (k, k), 0)
+
+    hsv = cv2.cvtColor(src, cv2.COLOR_BGR2HSV)
+    lower = np.array(hsv_lower, dtype=np.uint8)
+    upper = np.array(hsv_upper, dtype=np.uint8)
+    mask = cv2.inRange(hsv, lower, upper)
+
+    kernel = (
+        morph_kernel
+        if morph_kernel is not None
+        else cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+    return mask
+
+
+def detect_raw_yellow_balls(
+    mask: np.ndarray,
+    *,
+    min_area_px: float = 180.0,
+    min_radius_px: float = 8.0,
+    max_radius_px: float = 340.0,
+    min_circularity: float = 0.55,
+    min_solidity: float = 0.72,
+    min_extent: float = 0.50,
+    max_extent: float = 0.90,
+    min_fill_ratio: float = 0.50,
+    min_aspect_ratio: float = 0.55,
+    min_poly_vertices: int = 6,
+    relaxed: bool = False,
+) -> list[dict]:
+    """Extract circular yellow ball candidates from a binary mask.
+
+    Uses the reference contour pipeline (RETR_EXTERNAL, circularity >= 0.55,
+    minEnclosingCircle radius >= 8) plus ball-friendly anti-clutter guards that
+    reject flat polygons/rectangles/sticky-notes while keeping real yellow balls
+    under glare, shadows, finger overlap, and motion blur.
+    """
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    # Relaxed mode is used by RealtimeYellowBallDetector to allow already-locked tracks
+    # to survive brief glare/shadow/motion-blur frames without dropping or flickering.
+    gate_area = max(90.0, min_area_px * 0.65) if relaxed else min_area_px
+    gate_radius = max(5.0, min_radius_px - 2.0) if relaxed else min_radius_px
+    gate_circ = max(0.42, min_circularity - 0.10) if relaxed else min_circularity
+    gate_sol = max(0.62, min_solidity - 0.10) if relaxed else min_solidity
+    gate_min_ext = max(0.38, min_extent - 0.10) if relaxed else min_extent
+    gate_max_ext = min(0.94, max_extent + 0.03) if relaxed else max_extent
+    gate_asp = max(0.45, min_aspect_ratio - 0.10) if relaxed else min_aspect_ratio
+    gate_fill = max(0.40, min_fill_ratio - 0.10) if relaxed else min_fill_ratio
+
+    candidates: list[dict] = []
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < gate_area:
+            continue
+
+        perimeter = float(cv2.arcLength(cnt, True))
+        if perimeter <= 1e-6:
+            continue
+
+        circularity = (4.0 * math.pi * area) / (perimeter * perimeter)
+        if circularity < gate_circ:
+            continue
+
+        (enc_x, enc_y), enc_radius = cv2.minEnclosingCircle(cnt)
+        enc_r = float(enc_radius)
+        if enc_r < gate_radius or enc_r > max_radius_px:
+            continue
+
+        hull = cv2.convexHull(cnt)
+        hull_area = float(cv2.contourArea(hull))
+        if hull_area <= 1e-6:
+            continue
+        solidity = area / hull_area
+        if solidity < gate_sol:
+            continue
+
+        _, _, bw, bh = cv2.boundingRect(cnt)
+        bbox_area = float(bw * bh)
+        if bbox_area <= 1e-6:
+            continue
+        extent = area / bbox_area
+        if extent < gate_min_ext or extent > gate_max_ext:
+            continue
+
+        aspect_ratio = float(min(bw, bh)) / float(max(bw, bh))
+        if aspect_ratio < gate_asp:
+            continue
+
+        circle_area = math.pi * enc_r * enc_r
+        fill_ratio = area / max(circle_area, 1e-6)
+        if fill_ratio < gate_fill:
+            continue
+
+        # Reject sharp-cornered polygons (rectangles, sticky notes, pentagons) once the
+        # contour is large enough for polygon approximation to be reliable (r >= 12 px).
+        poly_verts = len(cv2.approxPolyDP(cnt, 0.03 * perimeter, True))
+        passes_poly = (enc_r < 12.0) or (poly_verts >= min_poly_vertices)
+        if not relaxed and not passes_poly:
+            continue
+
+        # Use minEnclosingCircle center/radius (handles bottom shadows & edge glare well);
+        # lightly blend with moments centroid when the contour is symmetric for sub-pixel smoothness.
+        cx, cy = float(enc_x), float(enc_y)
+        moments = cv2.moments(cnt)
+        if moments["m00"] > 1e-6 and fill_ratio >= 0.78:
+            mx = float(moments["m10"] / moments["m00"])
+            my = float(moments["m01"] / moments["m00"])
+            cx = 0.5 * cx + 0.5 * mx
+            cy = 0.5 * cy + 0.5 * my
+
+        passes_strict = (
+            area >= min_area_px
+            and enc_r >= min_radius_px
+            and circularity >= min_circularity
+            and solidity >= min_solidity
+            and min_extent <= extent <= max_extent
+            and aspect_ratio >= min_aspect_ratio
+            and fill_ratio >= min_fill_ratio
+            and passes_poly
+        )
+        confidence = min(1.0, (min(circularity, 1.0) + solidity + min(fill_ratio, 1.0)) / 3.0)
+
+        candidates.append(
+            {
+                "color": "YELLOW",
+                "x": cx,
+                "y": cy,
+                "r": enc_r,
+                "area": area,
+                "circularity": circularity,
+                "solidity": solidity,
+                "extent": extent,
+                "fill_ratio": fill_ratio,
+                "confidence": confidence,
+                "strict": passes_strict,
+            }
+        )
+
+    candidates.sort(key=lambda item: (item["strict"], item["r"], item["confidence"]), reverse=True)
+    return candidates
 
 
 @dataclass
@@ -79,88 +249,35 @@ class YellowBallDetector:
             return []
 
         cfg = self.config
-        blur_k = max(3, int(cfg.blur_kernel) | 1)
-        blurred = cv2.GaussianBlur(frame, (blur_k, blur_k), 0)
-        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+        mask = build_yellow_mask(
+            frame,
+            cfg.hsv_lower,
+            cfg.hsv_upper,
+            morph_kernel=self._morph_kernel,
+            blur_kernel=cfg.blur_kernel,
+        )
+        candidates = detect_raw_yellow_balls(
+            mask,
+            min_area_px=cfg.min_area_px,
+            min_radius_px=cfg.min_radius_px,
+            max_radius_px=cfg.max_radius_px,
+            min_circularity=cfg.min_circularity,
+            min_solidity=cfg.min_solidity,
+            min_extent=cfg.min_extent,
+            max_extent=cfg.max_extent,
+            min_fill_ratio=cfg.min_fill_ratio,
+            min_aspect_ratio=cfg.min_aspect_ratio,
+            relaxed=False,
+        )
+        return self._assign_track_ids(candidates, float(timestamp_seconds), frame_w=frame.shape[1])
 
-        lower = np.array(cfg.hsv_lower, dtype=np.uint8)
-        upper = np.array(cfg.hsv_upper, dtype=np.uint8)
-        mask = cv2.inRange(hsv, lower, upper)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._morph_kernel, iterations=1)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_kernel, iterations=2)
-
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        candidates: list[dict] = []
-        for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            if area < cfg.min_area_px:
-                continue
-
-            perimeter = float(cv2.arcLength(cnt, True))
-            if perimeter <= 1e-6:
-                continue
-
-            circularity = (4.0 * math.pi * area) / (perimeter * perimeter)
-            if circularity < cfg.min_circularity:
-                continue
-
-            hull = cv2.convexHull(cnt)
-            hull_area = float(cv2.contourArea(hull))
-            if hull_area <= 1e-6:
-                continue
-            solidity = area / hull_area
-            if solidity < cfg.min_solidity:
-                continue
-
-            _, _, bw, bh = cv2.boundingRect(cnt)
-            bbox_area = float(bw * bh)
-            if bbox_area <= 1e-6:
-                continue
-            extent = area / bbox_area
-            if extent < cfg.min_extent or extent > cfg.max_extent:
-                continue
-
-            aspect_ratio = float(min(bw, bh)) / float(max(bw, bh))
-            if aspect_ratio < cfg.min_aspect_ratio:
-                continue
-
-            (cx, cy), enc_radius = cv2.minEnclosingCircle(cnt)
-            if enc_radius < cfg.min_radius_px or enc_radius > cfg.max_radius_px:
-                continue
-
-            circle_area = math.pi * float(enc_radius) * float(enc_radius)
-            fill_ratio = area / max(circle_area, 1e-6)
-            if fill_ratio < cfg.min_fill_ratio:
-                continue
-
-            moments = cv2.moments(cnt)
-            if moments["m00"] > 1e-6:
-                cx = float(moments["m10"] / moments["m00"])
-                cy = float(moments["m01"] / moments["m00"])
-
-            equiv_r = math.sqrt(area / math.pi)
-            refined_r = 0.5 * float(enc_radius) + 0.5 * equiv_r
-            confidence = min(1.0, (min(circularity, 1.0) + solidity + min(fill_ratio, 1.0)) / 3.0)
-
-            candidates.append(
-                {
-                    "cx": float(cx),
-                    "cy": float(cy),
-                    "radius": refined_r,
-                    "circularity": circularity,
-                    "solidity": solidity,
-                    "extent": extent,
-                    "area": area,
-                    "fill_ratio": fill_ratio,
-                    "confidence": confidence,
-                }
-            )
-
-        candidates.sort(key=lambda item: item["radius"], reverse=True)
-        return self._assign_track_ids(candidates, float(timestamp_seconds))
-
-    def _assign_track_ids(self, candidates: list[dict], ts: float) -> list[BallDetection]:
+    def _assign_track_ids(
+        self,
+        candidates: list[dict],
+        ts: float,
+        *,
+        frame_w: int = 640,
+    ) -> list[BallDetection]:
         cfg = self.config
         stale_ids = [
             tid for tid, trk in self._tracks.items() if (ts - trk.last_seen) > cfg.track_ttl_s
@@ -168,16 +285,19 @@ class YellowBallDetector:
         for tid in stale_ids:
             del self._tracks[tid]
 
+        scale = max(1.0, float(frame_w) / 640.0)
+        max_dist = cfg.max_track_distance_px * scale
+
         used_tracks: set[int] = set()
         detections: list[BallDetection] = []
 
         for cand in candidates:
-            cx = cand["cx"]
-            cy = cand["cy"]
-            radius = cand["radius"]
+            cx = cand["x"]
+            cy = cand["y"]
+            radius = cand["r"]
 
             best_id: int | None = None
-            best_dist = cfg.max_track_distance_px
+            best_dist = max_dist
 
             for tid, trk in self._tracks.items():
                 if tid in used_tracks:
@@ -233,27 +353,27 @@ class YellowBallDetector:
 
 
 class RealtimeYellowBallDetector:
-    """High-precision, anti-flicker yellow ball detector with two-tier hysteresis.
+    """Responsive, anti-flicker yellow ball detector with CentroidBallTracker-style matching.
 
-    - Strict acquisition gate (matching YellowBallDetector's circularity, solidity, extent,
-      fill_ratio, aspect_ratio + vivid yellow HSV + multi-frame confirmation) so random room
-      objects (skin, wood, walls, boxes, polygons) are NEVER classified as yellow balls.
-    - Track-maintenance hysteresis + short coast hold so an already-confirmed yellow ball does
-      not flicker in and out during fast movement or brief motion blur.
+    - Uses the reference direct HSV + single-pass open/close + circularity >= 0.55 pipeline
+      with ball-friendly anti-clutter guards so real yellow balls are detected reliably even
+      under specular glare, shadows, or motion blur while flat clutter is rejected.
+    - Resilient multi-frame confirmation (1-frame grace period so a brief lighting flicker
+      does not wipe pending confirmation) + short coast hold so confirmed locks stay steady.
     """
 
     def __init__(
         self,
-        hsv_lower: tuple[int, int, int] = (19, 100, 90),
-        hsv_upper: tuple[int, int, int] = (36, 255, 255),
-        min_area_px: float = 250.0,
-        min_circularity: float = 0.65,
-        min_solidity: float = 0.85,
-        min_extent: float = 0.62,
-        max_extent: float = 0.89,
-        min_fill_ratio: float = 0.65,
-        min_aspect_ratio: float = 0.72,
-        min_radius_px: float = 10.0,
+        hsv_lower: tuple[int, int, int] = YELLOW_HSV_LOWER,
+        hsv_upper: tuple[int, int, int] = YELLOW_HSV_UPPER,
+        min_area_px: float = 180.0,
+        min_circularity: float = 0.55,
+        min_solidity: float = 0.72,
+        min_extent: float = 0.50,
+        max_extent: float = 0.90,
+        min_fill_ratio: float = 0.50,
+        min_aspect_ratio: float = 0.55,
+        min_radius_px: float = 8.0,
         max_radius_px: float = 340.0,
         max_match_dist_px: float = 115.0,
         confirm_frames: int = 3,
@@ -286,93 +406,6 @@ class RealtimeYellowBallDetector:
         self._pending.clear()
         self._next_num = 1
 
-    def _extract_candidates(self, mask: np.ndarray, frame_w: int, frame_h: int) -> list[dict]:
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        scale = max(1.0, frame_w / 640.0)
-        eff_min_area = self.min_area_px * min(scale * scale, 1.5)
-        relaxed_min_area = max(120.0, eff_min_area * 0.60)
-        cands: list[dict] = []
-
-        for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            if area < relaxed_min_area:
-                continue
-            perim = float(cv2.arcLength(cnt, True))
-            if perim <= 1e-6:
-                continue
-            circularity = (4.0 * math.pi * area) / (perim * perim)
-            # Early reject anything far from circular
-            if circularity < max(0.50, self.min_circularity - 0.12):
-                continue
-
-            hull = cv2.convexHull(cnt)
-            hull_area = float(cv2.contourArea(hull))
-            if hull_area <= 1e-6:
-                continue
-            solidity = area / hull_area
-            if solidity < max(0.72, self.min_solidity - 0.11):
-                continue
-
-            _, _, bw, bh = cv2.boundingRect(cnt)
-            bbox_area = float(bw * bh)
-            if bbox_area <= 1e-6:
-                continue
-            extent = area / bbox_area
-            if extent < (self.min_extent - 0.10) or extent > (self.max_extent + 0.04):
-                continue
-
-            aspect = float(min(bw, bh)) / float(max(bw, bh))
-            if aspect < max(0.58, self.min_aspect_ratio - 0.12):
-                continue
-
-            (x, y), enc_r = cv2.minEnclosingCircle(cnt)
-            if enc_r < max(7.0, self.min_radius_px - 2.0) or enc_r > self.max_radius_px:
-                continue
-
-            circle_area = math.pi * float(enc_r) * float(enc_r)
-            fill_ratio = area / max(circle_area, 1e-6)
-            if fill_ratio < max(0.54, self.min_fill_ratio - 0.11):
-                continue
-
-            m = cv2.moments(cnt)
-            if m["m00"] > 1e-6:
-                cx = float(m["m10"] / m["m00"])
-                cy = float(m["m01"] / m["m00"])
-            else:
-                cx, cy = float(x), float(y)
-
-            equiv_r = math.sqrt(area / math.pi)
-            refined_r = 0.5 * float(enc_r) + 0.5 * equiv_r
-
-            passes_strict = (
-                area >= eff_min_area
-                and enc_r >= self.min_radius_px
-                and circularity >= self.min_circularity
-                and solidity >= self.min_solidity
-                and self.min_extent <= extent <= self.max_extent
-                and aspect >= self.min_aspect_ratio
-                and fill_ratio >= self.min_fill_ratio
-            )
-            confidence = min(1.0, (min(circularity, 1.0) + solidity + min(fill_ratio, 1.0)) / 3.0)
-
-            cands.append(
-                {
-                    "color": "YELLOW",
-                    "x": cx,
-                    "y": cy,
-                    "r": refined_r,
-                    "area": area,
-                    "circularity": round(circularity, 3),
-                    "solidity": round(solidity, 3),
-                    "fill_ratio": round(fill_ratio, 3),
-                    "confidence": round(confidence, 3),
-                    "strict": passes_strict,
-                }
-            )
-
-        cands.sort(key=lambda d: (d["strict"], d["confidence"], d["r"]), reverse=True)
-        return cands
-
     def detect(
         self,
         frame: np.ndarray | None,
@@ -385,16 +418,32 @@ class RealtimeYellowBallDetector:
             return ([], empty_mask) if return_mask else []
 
         h, w = frame.shape[:2]
-        blurred = cv2.GaussianBlur(frame, (5, 5), 0)
-        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
-        lower = np.array(self.hsv_lower, dtype=np.uint8)
-        upper = np.array(self.hsv_upper, dtype=np.uint8)
+        mask = build_yellow_mask(
+            frame,
+            self.hsv_lower,
+            self.hsv_upper,
+            morph_kernel=self._kernel,
+            blur_kernel=0,
+        )
+        candidates = detect_raw_yellow_balls(
+            mask,
+            min_area_px=self.min_area_px,
+            min_radius_px=self.min_radius_px,
+            max_radius_px=self.max_radius_px,
+            min_circularity=self.min_circularity,
+            min_solidity=self.min_solidity,
+            min_extent=self.min_extent,
+            max_extent=self.max_extent,
+            min_fill_ratio=self.min_fill_ratio,
+            min_aspect_ratio=self.min_aspect_ratio,
+            relaxed=True,
+        )
+        for cand in candidates:
+            cand["circularity"] = round(cand["circularity"], 3)
+            cand["solidity"] = round(cand["solidity"], 3)
+            cand["fill_ratio"] = round(cand["fill_ratio"], 3)
+            cand["confidence"] = round(cand["confidence"], 3)
 
-        mask = cv2.inRange(hsv, lower, upper)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel, iterations=1)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel, iterations=2)
-
-        candidates = self._extract_candidates(mask, w, h)
         tracked = self._update_tracks(candidates, float(timestamp_seconds), frame_w=w, frame_h=h)
         return (tracked, mask) if return_mask else tracked
 
@@ -444,7 +493,7 @@ class RealtimeYellowBallDetector:
                 tr["missed"] = 0
                 tr["coasting"] = False
 
-        # 2. Coast briefly on unmatched confirmed tracks to prevent 1-second flicker
+        # 2. Coast briefly on unmatched confirmed tracks to prevent brief flicker drops
         expired: list[str] = []
         for tid in unmatched_tracks:
             tr = self._tracks[tid]
@@ -461,21 +510,30 @@ class RealtimeYellowBallDetector:
         for tid in expired:
             del self._tracks[tid]
 
-        # 3. Only STRICT candidates can enter / advance the pending confirmation buffer
+        # 3. Only STRICT candidates can enter / advance the pending confirmation buffer.
+        # Keep unmatched pending entries for 1 grace frame so a single glare flicker does not wipe progress.
+        used_pending: set[int] = set()
         next_pending: list[dict] = []
         for ci, det in enumerate(candidates):
             if ci in used_cands or not det["strict"]:
                 continue
 
-            matched_p = None
-            best_pd = max_dist * 0.7
-            for p in self._pending:
+            matched_pi = None
+            best_pd = max_dist * 0.75
+            for pi, p in enumerate(self._pending):
+                if pi in used_pending:
+                    continue
                 d = math.hypot(p["x"] - det["x"], p["y"] - det["y"])
                 if d < best_pd:
                     best_pd = d
-                    matched_p = p
+                    matched_pi = pi
 
-            hits = (matched_p["hits"] + 1) if matched_p is not None else 1
+            if matched_pi is not None:
+                used_pending.add(matched_pi)
+                hits = self._pending[matched_pi]["hits"] + 1
+            else:
+                hits = 1
+
             if hits >= self.confirm_frames:
                 tid = f"BALL_{self._next_num}_YELLOW"
                 self._next_num += 1
@@ -495,7 +553,16 @@ class RealtimeYellowBallDetector:
                     "coasting": False,
                 }
             else:
-                next_pending.append({"x": det["x"], "y": det["y"], "hits": hits, "last_seen": ts})
+                next_pending.append(
+                    {"x": det["x"], "y": det["y"], "hits": hits, "missed": 0, "last_seen": ts}
+                )
+
+        for pi, p in enumerate(self._pending):
+            if pi in used_pending:
+                continue
+            missed = p.get("missed", 0) + 1
+            if missed <= 1 and (ts - p["last_seen"]) <= 0.18:
+                next_pending.append({**p, "missed": missed})
 
         self._pending = next_pending
 
