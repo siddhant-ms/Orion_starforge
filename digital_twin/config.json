@@ -1,0 +1,90 @@
+{
+  "object": {
+    "name": "yellow_ball",
+    "shape": "sphere",
+    "diameter_m": 0.0762,
+    "color_hex": "#ffe600",
+    "detector": {
+      "type": "hsv_ball",
+      "hsv_lower": [16, 75, 75],
+      "hsv_upper": [40, 255, 255],
+      "min_circularity": 0.65,
+      "min_solidity": 0.85,
+      "min_extent": 0.65,
+      "max_extent": 0.89,
+      "min_fill_ratio": 0.66,
+      "min_aspect_ratio": 0.70
+    }
+  },
+  "camera": {
+    "pi_host": "pihost.local",
+    "stream_port": 7123,
+    "servo_port": 7124,
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "sensor_mode": [1536, 864],
+    "fixed_focus_dioptres": 1.0,
+    "fov_vertical_deg": 67.0,
+    "intrinsics": {
+      "calibrated": false,
+      "fx": 520.0,
+      "fy": 520.0,
+      "cx": 640.0,
+      "cy": 360.0,
+      "dist_coeffs": [0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+  },
+  "rig_kinematics": {
+    "base_to_pan_m": [0.0, 0.04, 0.0],
+    "pan_to_tilt_m": [0.0, 0.035, 0.0],
+    "tilt_to_camera_m": [0.0, 0.02, 0.025],
+    "pan_servo": {
+      "gpio": 12,
+      "physical_pin": 32,
+      "min_angle_deg": -90.0,
+      "max_angle_deg": 90.0,
+      "safe_start_limits_deg": [-45.0, 45.0],
+      "min_pulse_s": 0.0006,
+      "max_pulse_s": 0.0024,
+      "estimated_speed_deg_per_s": 240.0
+    },
+    "tilt_servo": {
+      "gpio": 13,
+      "physical_pin": 33,
+      "min_angle_deg": -90.0,
+      "max_angle_deg": 90.0,
+      "safe_start_limits_deg": [-45.0, 45.0],
+      "min_pulse_s": 0.0006,
+      "max_pulse_s": 0.0024,
+      "estimated_speed_deg_per_s": 240.0
+    },
+    "safety": {
+      "deadband_deg": 2.5,
+      "max_step_deg": 5.0,
+      "move_one_servo_at_a_time": true
+    }
+  },
+  "kalman": {
+    "process_noise_pos": 0.05,
+    "process_noise_vel": 1.2,
+    "meas_noise_xy_m": 0.012,
+    "meas_noise_depth_m": 0.065,
+    "outlier_mahalanobis_gate": 4.0,
+    "predict_max_lost_s": 0.5
+  },
+  "visuals": {
+    "max_particles": 1400,
+    "min_particles": 320,
+    "trail_points": 90,
+    "bloom_strength": 0.65,
+    "bloom_radius": 0.45,
+    "bloom_threshold": 0.25,
+    "speed_color_max_mps": 3.0
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8002,
+    "sim_update_hz": 30
+  }
+}

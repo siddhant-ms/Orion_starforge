@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Taurus — Live 3D Digital Twin</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --bg: #05070a;
+      --surface: #0b0f16;
+      --border: #1b2534;
+      --text: #e6edf3;
+      --muted: #8294aa;
+      --accent: #38bdf8;
+      --yellow: #ffe600;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      height: 100vh;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      overflow: hidden;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+    }
+
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(34, 197, 94, 0.14);
+      color: #86efac;
+    }
+
+    .badge.offline {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fde68a;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: 1fr 310px;
+      gap: 12px;
+      padding: 12px;
+      min-height: 0;
+    }
+
+    /* Separate, self-contained Digital Twin Block */
+    .twin-block {
+      position: relative;
+      background: #000000;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    #twin-viewport {
+      width: 100%;
+      height: 100%;
+    }
+
+    .hud {
+      position: absolute;
+      background: rgba(6, 9, 14, 0.78);
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      backdrop-filter: blur(6px);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.5;
+      z-index: 10;
+    }
+
+    #hud-telemetry {
+      top: 12px;
+      left: 12px;
+      min-width: 270px;
+      pointer-events: none;
+    }
+
+    #hud-views {
+      top: 12px;
+      right: 12px;
+      display: flex;
+      gap: 6px;
+      padding: 6px;
+    }
+
+    #hud-footer {
+      bottom: 12px;
+      left: 12px;
+      display: flex;
+      gap: 14px;
+      font-size: 11px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    #preview-pip {
+      position: absolute;
+      bottom: 12px;
+      right: 12px;
+      width: 240px;
+      height: 135px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 8px;
+      background: #000;
+      overflow: hidden;
+      display: none;
+      z-index: 10;
+    }
+
+    #preview-pip.visible { display: block; }
+    #preview-pip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+    .metric-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 3px 12px;
+      margin-top: 6px;
+    }
+
+    .label { color: var(--muted); }
+    .val { text-align: right; font-weight: 600; color: var(--text); }
+    .val.speed { color: var(--yellow); font-size: 14px; }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      border: 1px solid var(--border);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .status-TRACKING { color: #86efac; border-color: rgba(34, 197, 94, 0.4); }
+    .status-TRACKING .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .status-PREDICTING { color: #fde68a; border-color: rgba(245, 158, 11, 0.45); }
+    .status-PREDICTING .dot { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+    .status-LOST { color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+    .status-LOST .dot { background: var(--err); }
+
+    .side-block {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 8px;
+      text-transform: uppercase;
+    }
+
+    .btn-stack { display: flex; flex-direction: column; gap: 6px; }
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+    button {
+      background: #131b26;
+      color: var(--text);
+      border: 1px solid #263447;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s, border-color 0.12s;
+    }
+
+    button:hover { background: #1a2636; border-color: var(--accent); }
+    button.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: #e0f2fe;
+    }
+    button.ok-active {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: var(--ok);
+      color: #bbf7d0;
+    }
+
+    .turbo-bar {
+      height: 10px;
+      border-radius: 4px;
+      background: linear-gradient(90deg, #30123b, #4145ab, #2ab07f, #b8de29, #faba39, #d23105, #7a0403);
+      margin: 6px 0 3px;
+    }
+
+    .turbo-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .slider-row {
+      display: grid;
+      grid-template-columns: 58px 1fr 34px;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      margin-bottom: 5px;
+    }
+
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    #cal-msg {
+      font-size: 11px;
+      color: var(--accent);
+      min-height: 16px;
+      margin-top: 4px;
+    }
+
+    @media (max-width: 980px) {
+      main { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+      .side-block { max-height: 300px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>TAURUS // LIVE 3D DIGITAL TWIN</span>
+      <span class="badge" id="source-badge">CONNECTING TO PI...</span>
+    </div>
+    <div style="display:flex; gap:14px; align-items:center;">
+      <span class="label">WS: <strong id="ws-state" style="color:#e6edf3;">Connecting...</strong></span>
+      <span class="label">Transport: <strong style="color:#86efac;">Numbers Only</strong></span>
+    </div>
+  </header>
+
+  <main>
+    <!-- DEDICATED DIGITAL TWIN BLOCK (real-time black-void tracking viewport) -->
+    <section class="twin-block" id="digital-twin-block">
+      <div id="twin-viewport"></div>
+
+      <!-- Telemetry HUD -->
+      <div class="hud" id="hud-telemetry">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+          <strong style="letter-spacing:0.05em;">LIVE OBJECT TELEMETRY</strong>
+          <span class="status-pill status-LOST" id="status-pill">
+            <span class="dot"></span><span id="status-text">WAITING</span>
+          </span>
+        </div>
+        <div class="metric-grid">
+          <span class="label">Speed</span>          <span class="val speed" id="m-speed">0.00 m/s</span>
+          <span class="label">Vel (X, Y, Z)</span>  <span class="val" id="m-vel">+0.00, +0.00, +0.00</span>
+          <span class="label">Pos (X, Y, Z)</span>  <span class="val" id="m-pos">+0.00, +0.00, -0.00</span>
+          <span class="label">Distance</span>       <span class="val" id="m-dist">0.00 m</span>
+          <span class="label">Ball Size</span>      <span class="val" id="m-dims">Ø 76.2 mm (0 px)</span>
+          <span class="label">Rig Pan / Tilt</span> <span class="val" id="m-rig">+0.0° / +0.0°</span>
+        </div>
+      </div>
+
+      <!-- Camera View Mode Switcher -->
+      <div class="hud" id="hud-views">
+        <button data-view="orbit" class="active" title="Key 1">1 Orbit</button>
+        <button data-view="follow" title="Key 2">2 Follow</button>
+        <button data-view="top" title="Key 3">3 Top-Down</button>
+      </div>
+
+      <!-- Performance & Latency Readout -->
+      <div class="hud" id="hud-footer">
+        <span>Render: <strong id="m-rfps" style="color:#e6edf3;">--</strong> fps</span>
+        <span>Track: <strong id="m-ufps" style="color:#e6edf3;">--</strong> Hz</span>
+        <span>Latency: <strong id="m-lat" style="color:#86efac;">--</strong> ms</span>
+        <span>Particles: <strong id="m-pts" style="color:#bae6fd;">--</strong></span>
+      </div>
+
+      <!-- Optional Small Pi Camera Preview (OFF by default — zero video streamed until toggled ON) -->
+      <div id="preview-pip">
+        <img id="preview-img" alt="Optional Pi Camera Preview" />
+      </div>
+    </section>
+
+    <!-- SEPARATE CONTROL & CALIBRATION BLOCK -->
+    <aside class="side-block">
+      <div>
+        <div class="section-title">Live Gimbal &amp; Tracking</div>
+        <div class="btn-stack">
+          <button id="btn-autotrack">Auto-Track Servos: OFF</button>
+          <div class="btn-row">
+            <button id="btn-center">Center (0°, 0°)</button>
+            <button id="btn-reset-kf">Reset Filter</button>
+          </div>
+          <div class="btn-row">
+            <button id="btn-inv-pan">Invert Pan</button>
+            <button id="btn-inv-tilt">Invert Tilt</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Depth Calibration (f = <span id="fx-val">520.0</span> px)</div>
+        <div class="btn-stack">
+          <button id="btn-cal-1m" class="active">Hold Ball at 1.0 m → Calibrate</button>
+        </div>
+        <div id="cal-msg"></div>
+      </div>
+
+      <div>
+        <div class="section-title">Live Yellow HSV Tuning</div>
+        <div class="slider-row">
+          <span class="label">Hue Min</span>
+          <input id="s-hmin" type="range" min="0" max="60" value="16" />
+          <span id="v-hmin">16</span>
+        </div>
+        <div class="slider-row">
+          <span class="label">Hue Max</span>
+          <input id="s-hmax" type="range" min="15" max="90" value="40" />
+          <span id="v-hmax">40</span>
+        </div>
+        <div class="slider-row">
+          <span class="label">Sat Min</span>
+          <input id="s-smin" type="range" min="20" max="200" value="75" />
+          <span id="v-smin">75</span>
+        </div>
+        <div class="slider-row">
+          <span class="label">Val Min</span>
+          <input id="s-vmin" type="range" min="20" max="200" value="75" />
+          <span id="v-vmin">75</span>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Speed Trail Colormap (Turbo)</div>
+        <div class="turbo-bar"></div>
+        <div class="turbo-labels">
+          <span>0.0 m/s</span>
+          <span>1.5 m/s</span>
+          <span>3.0+ m/s</span>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Viewport</div>
+        <div class="btn-stack">
+          <button id="btn-preview-toggle">Optional Pi Preview: OFF</button>
+          <button id="btn-clear-trail">Clear Ribbon Trail</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Rig Config</div>
+        <div class="kv-row"><span class="label">Target</span><span id="cfg-obj">yellow_ball</span></div>
+        <div class="kv-row"><span class="label">Real Diameter</span><span id="cfg-diam">0.0762 m</span></div>
+        <div class="kv-row"><span class="label">Servos</span><span>GPIO 12 / 13 (±45°)</span></div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module">
+    import { DigitalTwinViewport } from "/static/twin_scene.js";
+
+    const cfg = await fetch("/api/config").then((r) => r.json());
+    document.getElementById("cfg-obj").textContent = cfg.object.name;
+    document.getElementById("cfg-diam").textContent = `${cfg.object.diameter_m} m`;
+
+    const viewport = new DigitalTwinViewport(document.getElementById("twin-viewport"), cfg);
+    viewport.start();
+
+    const sourceBadge = document.getElementById("source-badge");
+    const wsStateEl = document.getElementById("ws-state");
+    const statusPill = document.getElementById("status-pill");
+    const statusText = document.getElementById("status-text");
+    const mSpeed = document.getElementById("m-speed");
+    const mVel = document.getElementById("m-vel");
+    const mPos = document.getElementById("m-pos");
+    const mDist = document.getElementById("m-dist");
+    const mDims = document.getElementById("m-dims");
+    const mRig = document.getElementById("m-rig");
+    const mRfps = document.getElementById("m-rfps");
+    const mUfps = document.getElementById("m-ufps");
+    const mLat = document.getElementById("m-lat");
+    const mPts = document.getElementById("m-pts");
+    const fxVal = document.getElementById("fx-val");
+    const calMsg = document.getElementById("cal-msg");
+
+    const btnAutoTrack = document.getElementById("btn-autotrack");
+    const btnInvPan = document.getElementById("btn-inv-pan");
+    const btnInvTilt = document.getElementById("btn-inv-tilt");
+
+    let ws = null;
+    let wsFrames = 0;
+    let wsFps = 0;
+    let wsLastT = performance.now();
+    let rttHalfMs = 1.0;
+    let currentState = { auto_track: false, invert_pan: false, invert_tilt: false };
+
+    function fmtSigned(n) {
+      return `${n >= 0 ? "+" : ""}${Number(n).toFixed(2)}`;
+    }
+
+    function updateHud(data) {
+      currentState = data;
+      const obj = data.object;
+      const rig = data.rig;
+
+      if (data.pi_connected) {
+        sourceBadge.textContent = `PI LIVE (${data.pi_host} · ${Number(data.capture_fps || 0).toFixed(0)} fps)`;
+        sourceBadge.classList.remove("offline");
+      } else {
+        sourceBadge.textContent = `PI OFFLINE (${data.pi_host})`;
+        sourceBadge.classList.add("offline");
+      }
+
+      statusPill.className = `status-pill status-${obj.status}`;
+      statusText.textContent =
+        obj.status === "PREDICTING"
+          ? `PREDICTING (${obj.lost_for_s.toFixed(2)}s)`
+          : obj.status;
+
+      mSpeed.textContent = `${obj.speed.toFixed(2)} m/s`;
+      mVel.textContent = `${fmtSigned(obj.vel[0])}, ${fmtSigned(obj.vel[1])}, ${fmtSigned(obj.vel[2])}`;
+      mPos.textContent = `${fmtSigned(obj.pos[0])}, ${fmtSigned(obj.pos[1])}, ${fmtSigned(obj.pos[2])}`;
+      mDist.textContent = `${obj.distance_m.toFixed(2)} m`;
+      mDims.textContent = `Ø ${(obj.diameter_m * 1000).toFixed(1)} mm (${Math.round((obj.r_px || 0) * 2)} px)`;
+      mRig.textContent = `${fmtSigned(rig.pan_deg)}° / ${fmtSigned(rig.tilt_deg)}°`;
+      if (data.fx) fxVal.textContent = Number(data.fx).toFixed(1);
+
+      const totalLatencyMs = (data.pipeline_ms || 0) + rttHalfMs;
+      mLat.textContent = totalLatencyMs.toFixed(1);
+      mLat.style.color = totalLatencyMs < 150 ? "#86efac" : "#fca5a5";
+
+      btnAutoTrack.textContent = `Auto-Track Servos: ${data.auto_track ? "ON" : "OFF"}`;
+      btnAutoTrack.classList.toggle("ok-active", Boolean(data.auto_track));
+      btnInvPan.classList.toggle("active", Boolean(data.invert_pan));
+      btnInvTilt.classList.toggle("active", Boolean(data.invert_tilt));
+    }
+
+    setInterval(() => {
+      mRfps.textContent = viewport.renderFps.toFixed(0);
+      mUfps.textContent = wsFps.toFixed(1);
+      mPts.textContent = String(viewport.activeParticleCap);
+    }, 300);
+
+    function connectWs() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws`);
+      ws.onopen = () => {
+        wsStateEl.textContent = "LIVE";
+        wsStateEl.style.color = "#86efac";
+      };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "pong" && msg.client_t_ms) {
+          rttHalfMs = Math.max(0.2, (performance.now() - msg.client_t_ms) * 0.5);
+          return;
+        }
+        wsFrames++;
+        const now = performance.now();
+        if (now - wsLastT >= 500) {
+          wsFps = (wsFrames * 1000) / (now - wsLastT);
+          wsFrames = 0;
+          wsLastT = now;
+        }
+        viewport.pushState(msg);
+        updateHud(msg);
+      };
+      ws.onclose = () => {
+        wsStateEl.textContent = "RECONNECTING...";
+        wsStateEl.style.color = "#fde68a";
+        setTimeout(connectWs, 1000);
+      };
+      ws.onerror = () => ws.close();
+    }
+    connectWs();
+
+    setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", client_t_ms: performance.now() }));
+      }
+    }, 1000);
+
+    async function postControl(body) {
+      const r = await fetch("/api/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || "Control error");
+      return j;
+    }
+
+    // View mode switcher
+    const viewButtons = document.querySelectorAll("[data-view]");
+    function selectView(v) {
+      viewport.setViewMode(v);
+      viewButtons.forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+    }
+    viewButtons.forEach((b) => b.addEventListener("click", () => selectView(b.dataset.view)));
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "1") selectView("orbit");
+      if (e.key === "2") selectView("follow");
+      if (e.key === "3") selectView("top");
+    });
+
+    btnAutoTrack.addEventListener("click", () => {
+      postControl({ auto_track: !currentState.auto_track }).catch(console.error);
+    });
+    btnInvPan.addEventListener("click", () => {
+      postControl({ invert_pan: !currentState.invert_pan }).catch(console.error);
+    });
+    btnInvTilt.addEventListener("click", () => {
+      postControl({ invert_tilt: !currentState.invert_tilt }).catch(console.error);
+    });
+    document.getElementById("btn-center").addEventListener("click", () => {
+      postControl({ center_servos: true }).catch(console.error);
+    });
+    document.getElementById("btn-reset-kf").addEventListener("click", () => {
+      viewport.clearTrail();
+      postControl({ reset_kalman: true }).catch(console.error);
+    });
+    document.getElementById("btn-cal-1m").addEventListener("click", async () => {
+      calMsg.textContent = "Calibrating at 1.0 m...";
+      try {
+        const res = await postControl({ calibrate_1m: true });
+        calMsg.textContent = `Calibrated: f=${res.calibration.fx} px (Ø=${res.calibration.measured_diameter_px} px)`;
+      } catch (err) {
+        calMsg.textContent = err.message;
+      }
+    });
+
+    // Live HSV tuning sliders
+    const sHmin = document.getElementById("s-hmin");
+    const sHmax = document.getElementById("s-hmax");
+    const sSmin = document.getElementById("s-smin");
+    const sVmin = document.getElementById("s-vmin");
+    const pushHsv = () => {
+      document.getElementById("v-hmin").textContent = sHmin.value;
+      document.getElementById("v-hmax").textContent = sHmax.value;
+      document.getElementById("v-smin").textContent = sSmin.value;
+      document.getElementById("v-vmin").textContent = sVmin.value;
+      postControl({
+        h_min: Number(sHmin.value),
+        h_max: Number(sHmax.value),
+        s_min: Number(sSmin.value),
+        v_min: Number(sVmin.value),
+      }).catch(console.error);
+    };
+    [sHmin, sHmax, sSmin, sVmin].forEach((el) => el.addEventListener("input", pushHsv));
+
+    document.getElementById("btn-clear-trail").addEventListener("click", () => viewport.clearTrail());
+
+    // Optional Pi preview toggle (connects /preview_feed only while visible)
+    const previewBtn = document.getElementById("btn-preview-toggle");
+    const previewPip = document.getElementById("preview-pip");
+    const previewImg = document.getElementById("preview-img");
+    previewBtn.addEventListener("click", () => {
+      const on = previewPip.classList.toggle("visible");
+      previewBtn.textContent = `Optional Pi Preview: ${on ? "ON" : "OFF"}`;
+      previewBtn.classList.toggle("active", on);
+      previewImg.src = on ? `/preview_feed?t=${Date.now()}` : "";
+    });
+  </script>
+</body>
+</html>

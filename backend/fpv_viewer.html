@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Taurus — Live Feed + 3D FPV &amp; Gimbal Control</title>
+  <style>
+    :root {
+      --bg: #080b10;
+      --panel: #0d121a;
+      --border: #1e2836;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --yellow: #ffe600;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .panel {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--panel);
+      overflow: hidden;
+    }
+
+    .panel:first-child {
+      border-right: 1px solid var(--border);
+      background: #06080c;
+    }
+
+    #video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    #three-panel canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .hud-box {
+      position: absolute;
+      background: rgba(8, 12, 18, 0.80);
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      backdrop-filter: blur(6px);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.5;
+      z-index: 10;
+    }
+
+    #stream-hud {
+      top: 12px;
+      left: 12px;
+      pointer-events: none;
+    }
+
+    #xyz-hud {
+      top: 12px;
+      left: 12px;
+      min-width: 280px;
+      pointer-events: none;
+    }
+
+    #servo-panel {
+      bottom: 36px;
+      right: 12px;
+      width: 310px;
+      font-size: 11.5px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .row:last-child { margin-bottom: 0; }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+
+    .ball-line {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 3px 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .ball-line.primary {
+      color: #fff;
+    }
+
+    .z-val {
+      color: var(--yellow);
+      font-weight: 700;
+    }
+
+    .muted { color: var(--muted); }
+
+    .btn-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+
+    button {
+      background: #141d29;
+      color: var(--text);
+      border: 1px solid #28364a;
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+
+    button:hover {
+      background: #1c293a;
+      border-color: var(--accent);
+    }
+
+    button.active {
+      background: rgba(34, 197, 94, 0.18);
+      border-color: var(--ok);
+      color: #bbf7d0;
+    }
+
+    button.accent {
+      background: rgba(56, 189, 248, 0.15);
+      border-color: var(--accent);
+      color: #bae6fd;
+    }
+
+    .jog-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 32px);
+      gap: 4px;
+      justify-content: center;
+      margin-top: 6px;
+    }
+
+    .jog-grid button {
+      padding: 4px 0;
+      text-align: center;
+    }
+
+    .panel-label {
+      position: absolute;
+      bottom: 10px;
+      left: 12px;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    #cal-msg {
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--accent);
+      min-height: 15px;
+    }
+
+    @media (max-width: 960px) {
+      body { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+      .panel:first-child { border-right: none; border-bottom: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <!-- LEFT PANEL: Live Annotated MJPEG Feed -->
+  <div class="panel">
+    <img id="video" src="/video_feed" alt="Live Annotated Detection Feed" />
+    <div class="hud-box" id="stream-hud">
+      <div class="row">
+        <span class="pill"><span class="dot" id="pi-dot"></span><span id="pi-status">Connecting...</span></span>
+        <span class="muted" id="res-label">--</span>
+      </div>
+      <div class="muted" id="fps-label">Capture: -- fps | Proc: -- fps | -- ms</div>
+    </div>
+    <div class="panel-label">LIVE ANNOTATED FEED (HOST DETECTION)</div>
+  </div>
+
+  <!-- RIGHT PANEL: Real-Time Three.js 3D FPV -->
+  <div class="panel" id="three-panel">
+    <div class="hud-box" id="xyz-hud">
+      <div class="row">
+        <strong>3D TARGETS (METERS)</strong>
+        <span class="pill"><span class="dot" id="ws-dot"></span><span id="ws-status">WS</span></span>
+      </div>
+      <div id="targets-list" class="muted">Waiting for telemetry...</div>
+    </div>
+
+    <div class="hud-box" id="servo-panel">
+      <div class="row">
+        <strong>PI GIMBAL TRIGGERS</strong>
+        <span class="pill"><span class="dot" id="servo-dot"></span><span id="servo-backend">--</span></span>
+      </div>
+      <div class="row">
+        <span>Pan: <strong id="pan-val">0.0°</strong></span>
+        <span>Tilt: <strong id="tilt-val">0.0°</strong></span>
+        <span class="muted">Tx: <span id="tx-count">0</span></span>
+      </div>
+      <div class="muted" id="last-trigger">Last trigger: none</div>
+
+      <div class="btn-row">
+        <button id="btn-autotrack" class="active">Auto-Track: ON</button>
+        <button id="btn-center">Center</button>
+        <button id="btn-inv-pan">Inv Pan</button>
+        <button id="btn-inv-tilt">Inv Tilt</button>
+      </div>
+
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-top:8px; gap:8px;">
+        <div class="jog-grid">
+          <div></div>
+          <button data-jog="0,5" title="Tilt Up">▲</button>
+          <div></div>
+          <button data-jog="-5,0" title="Pan Left">◀</button>
+          <button id="btn-center-sm" title="Center">●</button>
+          <button data-jog="5,0" title="Pan Right">▶</button>
+          <div></div>
+          <button data-jog="0,-5" title="Tilt Down">▼</button>
+          <div></div>
+        </div>
+        <div style="flex:1; text-align:right;">
+          <div class="muted">f = <span id="focal-val">520.0</span> px</div>
+          <div class="btn-row" style="justify-content:flex-end;">
+            <button id="btn-cal-1m" class="accent" title="Hold a 3-inch yellow ball exactly 1.0 m from the lens">Calibrate 1.0m</button>
+            <button id="btn-cal-reset" title="Reset focal length to default">Reset</button>
+          </div>
+        </div>
+      </div>
+      <div id="cal-msg"></div>
+    </div>
+
+    <div class="panel-label">3D FPV SPACE (REAL SCALE: Ø 0.0762m | FORWARD: -Z)</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
+
+    const container = document.getElementById("three-panel");
+    const targetsList = document.getElementById("targets-list");
+    const piDot = document.getElementById("pi-dot");
+    const piStatus = document.getElementById("pi-status");
+    const resLabel = document.getElementById("res-label");
+    const fpsLabel = document.getElementById("fps-label");
+    const wsDot = document.getElementById("ws-dot");
+    const wsStatus = document.getElementById("ws-status");
+    const servoDot = document.getElementById("servo-dot");
+    const servoBackend = document.getElementById("servo-backend");
+    const panVal = document.getElementById("pan-val");
+    const tiltVal = document.getElementById("tilt-val");
+    const txCount = document.getElementById("tx-count");
+    const lastTrigger = document.getElementById("last-trigger");
+    const focalVal = document.getElementById("focal-val");
+    const calMsg = document.getElementById("cal-msg");
+
+    const btnAutoTrack = document.getElementById("btn-autotrack");
+    const btnInvPan = document.getElementById("btn-inv-pan");
+    const btnInvTilt = document.getElementById("btn-inv-tilt");
+
+    // ── Three.js First-Person Scene ─────────────────────────────────────────
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x080b10);
+
+    const camera = new THREE.PerspectiveCamera(
+      67,
+      container.clientWidth / container.clientHeight,
+      0.04,
+      25
+    );
+    camera.position.set(0, 0, 0);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    container.appendChild(renderer.domElement);
+
+    // Subtle studio lighting for crisp 3D depth shading on the yellow spheres
+    scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+    keyLight.position.set(1.2, 2.2, 1.4);
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.35);
+    rimLight.position.set(-1.5, -0.5, -1.0);
+    scene.add(rimLight);
+
+    // Floor reference grid (0.5 m below optical axis)
+    const FLOOR_Y = -0.5;
+    const grid = new THREE.GridHelper(8, 32, 0x26415c, 0x131d29);
+    grid.position.set(0, FLOOR_Y, -4.0);
+    scene.add(grid);
+
+    // Subtle optical center ray along -Z
+    const axisGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, -0.15),
+      new THREE.Vector3(0, 0, -4.0),
+    ]);
+    const axisMat = new THREE.LineBasicMaterial({ color: 0x1e3a52, transparent: true, opacity: 0.65 });
+    scene.add(new THREE.Line(axisGeo, axisMat));
+
+    function makeTextSprite(text) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 160;
+      canvas.height = 48;
+      const ctx = canvas.getContext("2d");
+      ctx.font = "bold 24px monospace";
+      ctx.fillStyle = "#5a82a6";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, 80, 24);
+      const tex = new THREE.CanvasTexture(canvas);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
+      const sprite = new THREE.Sprite(mat);
+      sprite.scale.set(0.22, 0.066, 1);
+      return sprite;
+    }
+
+    // Depth reference rings along -Z
+    [0.5, 1.0, 1.5, 2.0, 3.0].forEach((d) => {
+      const radius = 0.22;
+      const ringGeo = new THREE.RingGeometry(radius, radius + 0.004, 64);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: d === 1.0 ? 0x38bdf8 : 0x233b52,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: d === 1.0 ? 0.75 : 0.45,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(0, 0, -d);
+      scene.add(ring);
+
+      const tag = makeTextSprite(`${d.toFixed(1)}m`);
+      tag.position.set(0, -radius - 0.05, -d);
+      scene.add(tag);
+    });
+
+    // Pool of ball entities (sphere + floor drop-line + floor shadow dot + lock ring)
+    const sphereGeo = new THREE.SphereGeometry(1, 28, 28);
+    const primaryMat = new THREE.MeshStandardMaterial({
+      color: 0xffe600,
+      roughness: 0.30,
+      metalness: 0.05,
+      emissive: 0x332c00,
+    });
+    const secondaryMat = new THREE.MeshStandardMaterial({
+      color: 0xe6d235,
+      roughness: 0.40,
+      metalness: 0.05,
+    });
+    const lockRingGeo = new THREE.RingGeometry(1.22, 1.32, 40);
+    const lockRingMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+    });
+    const shadowDotGeo = new THREE.CircleGeometry(1, 24);
+    const shadowDotMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.35,
+    });
+
+    const ballPool = [];
+    function getBallEntity(index) {
+      while (ballPool.length <= index) {
+        const mesh = new THREE.Mesh(sphereGeo, primaryMat);
+        const lockRing = new THREE.Mesh(lockRingGeo, lockRingMat);
+        const shadowDot = new THREE.Mesh(shadowDotGeo, shadowDotMat);
+        shadowDot.rotation.x = -Math.PI / 2;
+
+        const dropGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, FLOOR_Y, 0),
+        ]);
+        const dropLine = new THREE.Line(
+          dropGeo,
+          new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35 })
+        );
+
+        scene.add(mesh, lockRing, shadowDot, dropLine);
+        ballPool.push({ mesh, lockRing, shadowDot, dropLine });
+      }
+      return ballPool[index];
+    }
+
+    let currentServo = { auto_track: true, invert_pan: false, invert_tilt: false };
+
+    function updateSceneAndHud(data) {
+      // Sync camera vertical FOV to active pinhole focal length
+      if (data.frame_h && data.focal_px) {
+        const vFovDeg = (2 * Math.atan(data.frame_h / (2 * data.focal_px)) * 180) / Math.PI;
+        if (Math.abs(camera.fov - vFovDeg) > 0.25 && vFovDeg > 15 && vFovDeg < 130) {
+          camera.fov = vFovDeg;
+          camera.updateProjectionMatrix();
+        }
+      }
+
+      // Left panel stream telemetry
+      const connected = Boolean(data.pi_connected);
+      piDot.className = "dot " + (connected ? "ok" : "warn");
+      piStatus.textContent =
+        data.source === "pi"
+          ? connected
+            ? `PI LIVE (${data.pi_host})`
+            : `PI OFFLINE (${data.pi_host})`
+          : `SOURCE: ${String(data.source || "local").toUpperCase()}`;
+      resLabel.textContent = `${data.frame_w || "--"}×${data.frame_h || "--"}`;
+      fpsLabel.textContent = `Capture: ${(data.capture_fps ?? 0).toFixed(1)} fps | Proc: ${(data.fps ?? 0).toFixed(1)} fps | ${(data.latency_ms ?? 0).toFixed(1)} ms`;
+      if (data.focal_px) {
+        focalVal.textContent = Number(data.focal_px).toFixed(1);
+      }
+
+      // 3D ball spheres
+      const balls = data.balls || [];
+      const primaryId = data.primary_id;
+
+      for (let i = 0; i < Math.max(balls.length, ballPool.length); i++) {
+        const ent = getBallEntity(i);
+        if (i < balls.length) {
+          const b = balls[i];
+          const isPrimary = b.id === primaryId;
+          const x = b.x;
+          const y = b.y;
+          const z = -b.z; // Three.js forward is -Z
+          const r = b.r || 0.0381;
+
+          ent.mesh.visible = true;
+          ent.mesh.material = isPrimary ? primaryMat : secondaryMat;
+          ent.mesh.scale.setScalar(r);
+          ent.mesh.position.set(x, y, z);
+
+          ent.lockRing.visible = isPrimary;
+          if (isPrimary) {
+            ent.lockRing.scale.setScalar(r);
+            ent.lockRing.position.set(x, y, z);
+            ent.lockRing.lookAt(0, 0, 0);
+          }
+
+          ent.shadowDot.visible = true;
+          ent.shadowDot.scale.setScalar(r * 0.85);
+          ent.shadowDot.position.set(x, FLOOR_Y + 0.002, z);
+
+          ent.dropLine.visible = true;
+          const posAttr = ent.dropLine.geometry.attributes.position;
+          posAttr.setXYZ(0, x, y, z);
+          posAttr.setXYZ(1, x, FLOOR_Y, z);
+          posAttr.needsUpdate = true;
+        } else {
+          ent.mesh.visible = false;
+          ent.lockRing.visible = false;
+          ent.shadowDot.visible = false;
+          ent.dropLine.visible = false;
+        }
+      }
+
+      // XYZ target readout
+      if (balls.length === 0) {
+        targetsList.innerHTML = '<div class="muted">No yellow balls detected</div>';
+      } else {
+        targetsList.innerHTML = balls
+          .map((b) => {
+            const isPrimary = b.id === primaryId;
+            return `<div class="ball-line ${isPrimary ? "primary" : ""}">
+              <span>${isPrimary ? "◉" : "○"} #${b.id}</span>
+              <span>X=${b.x >= 0 ? "+" : ""}${b.x.toFixed(2)}</span>
+              <span>Y=${b.y >= 0 ? "+" : ""}${b.y.toFixed(2)}</span>
+              <span class="z-val">Z=${b.z.toFixed(2)}m</span>
+              <span class="muted">${(b.r_px * 2).toFixed(0)}px</span>
+            </div>`;
+          })
+          .join("");
+      }
+
+      // Servo telemetry & controls
+      const servo = data.servo;
+      if (servo) {
+        currentServo = servo;
+        panVal.textContent = `${servo.pan_deg >= 0 ? "+" : ""}${Number(servo.pan_deg).toFixed(1)}°`;
+        tiltVal.textContent = `${servo.tilt_deg >= 0 ? "+" : ""}${Number(servo.tilt_deg).toFixed(1)}°`;
+        txCount.textContent = String(servo.trigger_count ?? 0);
+        servoBackend.textContent = servo.pi_ack_ok
+          ? `PI:${servo.pi_backend}`
+          : data.source === "pi"
+          ? "NO ACK"
+          : "SIM";
+        servoDot.className = "dot " + (servo.pi_ack_ok ? "ok" : "warn");
+
+        btnAutoTrack.textContent = `Auto-Track: ${servo.auto_track ? "ON" : "OFF"}`;
+        btnAutoTrack.classList.toggle("active", Boolean(servo.auto_track));
+        btnInvPan.classList.toggle("active", Boolean(servo.invert_pan));
+        btnInvTilt.classList.toggle("active", Boolean(servo.invert_tilt));
+
+        if (servo.last_trigger) {
+          const lt = servo.last_trigger;
+          const src = lt.source === "auto_track" ? `track #${lt.target_id}` : lt.type;
+          lastTrigger.textContent = `Trigger (${src}): pan=${lt.pan_deg}° tilt=${lt.tilt_deg}° (Δ${lt.d_pan_deg}, ${lt.d_tilt_deg})`;
+        }
+      }
+    }
+
+    // ── Control API calls ───────────────────────────────────────────────────
+    async function postJson(url, body) {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json.detail || "Request failed");
+      return json;
+    }
+
+    btnAutoTrack.addEventListener("click", () => {
+      postJson("/api/servo/config", { auto_track: !currentServo.auto_track }).catch(console.error);
+    });
+    btnInvPan.addEventListener("click", () => {
+      postJson("/api/servo/config", { invert_pan: !currentServo.invert_pan }).catch(console.error);
+    });
+    btnInvTilt.addEventListener("click", () => {
+      postJson("/api/servo/config", { invert_tilt: !currentServo.invert_tilt }).catch(console.error);
+    });
+    document.getElementById("btn-center").addEventListener("click", () => {
+      postJson("/api/servo/command", { type: "center" }).catch(console.error);
+    });
+    document.getElementById("btn-center-sm").addEventListener("click", () => {
+      postJson("/api/servo/command", { type: "center" }).catch(console.error);
+    });
+    document.querySelectorAll("[data-jog]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [dp, dt] = btn.dataset.jog.split(",").map(Number);
+        postJson("/api/servo/command", { type: "delta", d_pan_deg: dp, d_tilt_deg: dt }).catch(console.error);
+      });
+    });
+
+    document.getElementById("btn-cal-1m").addEventListener("click", async () => {
+      calMsg.textContent = "Calibrating at 1.0 m...";
+      try {
+        const res = await postJson("/api/calibration", { calibrate_distance_m: 1.0 });
+        calMsg.textContent = `Calibrated: f=${res.focal_px}px (Ø=${res.measured_diameter_px}px @ 1.0m)`;
+      } catch (err) {
+        calMsg.textContent = err.message;
+      }
+    });
+
+    document.getElementById("btn-cal-reset").addEventListener("click", async () => {
+      const res = await postJson("/api/calibration", { reset: true });
+      calMsg.textContent = `Reset focal length to f=${res.focal_px}px`;
+    });
+
+    // ── Auto-reconnecting WebSocket ─────────────────────────────────────────
+    function connectWs() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      ws.onopen = () => {
+        wsDot.className = "dot ok";
+        wsStatus.textContent = "WS LIVE";
+      };
+      ws.onmessage = (ev) => {
+        try {
+          updateSceneAndHud(JSON.parse(ev.data));
+        } catch (err) {
+          console.error(err);
+        }
+      };
+      ws.onclose = () => {
+        wsDot.className = "dot err";
+        wsStatus.textContent = "RECONNECTING";
+        setTimeout(connectWs, 1000);
+      };
+      ws.onerror = () => ws.close();
+    }
+    connectWs();
+
+    // ── Render loop & responsive resize ─────────────────────────────────────
+    window.addEventListener("resize", () => {
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
