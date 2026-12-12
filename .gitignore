@@ -1,0 +1,8 @@
+﻿.vscode/sftp.json
+__pycache__/
+*.pyc
+.venv/
+*.zip
+/test.py
+COMMANDS.txt
+
