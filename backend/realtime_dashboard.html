@@ -794,11 +794,33 @@
       } else {
         ballsEl.innerHTML = s.balls.map((b) => {
           const isL = b.id === s.locked_id;
+          const depthTxt = b.depth_m != null ? ` · D=${Number(b.depth_m).toFixed(2)}m` : "";
           return `<div class="stat-row">
             <span class="${isL ? "val-accent" : "val"}">${b.id}${isL ? " [LOCKED]" : ""}</span>
-            <span class="label">(${b.x}, ${b.y}) r=${b.r}px c=${b.circularity}</span>
+            <span class="label">(${b.x}, ${b.y}) r=${b.r}px${depthTxt}</span>
           </div>`;
         }).join("");
+      }
+
+      // Live 3D View sync (6cm ball pinhole depth estimation + pan-tilt camera cone)
+      if (window.TaurusView3D) {
+        const panWorld = s.tracker?.pan_deg ?? s.gimbal?.pan_deg ?? 0;
+        const tiltWorld = s.tracker?.tilt_deg ?? s.gimbal?.tilt_deg ?? 0;
+        window.TaurusView3D.setCameraAngles(panWorld, tiltWorld);
+        window.TaurusView3D.setBalls(s.balls || [], s.locked_id);
+
+        const primary = (s.balls || []).find((b) => b.id === s.locked_id) || (s.balls || [])[0];
+        const xyzText = primary && primary.x_m != null
+          ? `${Number(primary.x_m).toFixed(2)} / ${Number(primary.y_m).toFixed(2)} / ${Number(primary.depth_m).toFixed(2)}m`
+          : "--";
+        const latMs = s.server_ts_ms ? Math.max(0, Math.min(2000, Date.now() - Number(s.server_ts_ms))) : null;
+        window.TaurusView3D.updateHud({
+          ballCount: (s.balls || []).length,
+          xyzText,
+          updateHz: Number(s.pi_fps || 0),
+          latencyMs: latMs,
+          connStatus: s.stream_active && s.pi_connected ? "Live (6cm)" : "Standby",
+        });
       }
 
       // Event log

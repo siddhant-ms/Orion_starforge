@@ -41,7 +41,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.yellow_mask_tracker import YellowMaskConfig, YellowMaskDetector
+from core.yellow_mask_tracker import YellowMaskConfig, YellowMaskDetector, estimate_ball_3d
 from digital_twin.pipeline import CustomPiStreamReader
 from taurus.config import provisional_config
 from taurus.tracking.boundary_tracker import AsyncPiServoSender, BoundaryPanTiltController
@@ -921,17 +921,40 @@ class RealtimeDashboardRuntime:
                 fps_t0 = now_mono
 
     def snapshot(self) -> dict[str, Any]:
+        tracker_snap = self.stable_tracker.snapshot()
+        fw, fh = self.latest_frame_size
+        pan_world = tracker_snap.pan_deg
+        tilt_world = tracker_snap.tilt_deg
+        ball_diam_m = float(self.cfg.ball_diameter_m)
+        fov_h = float(self.tracker_cfg.fov_h_deg)
+
         with self._lock:
-            balls_summary = [
-                {
-                    "id": b["id"],
-                    "x": round(b["x"], 1),
-                    "y": round(b["y"], 1),
-                    "r": round(b["r"], 1),
-                    "circularity": b.get("circularity", 0.0),
-                }
-                for b in self.latest_balls[:6]
-            ]
+            balls_summary = []
+            for b in self.latest_balls[:6]:
+                p3d = estimate_ball_3d(
+                    b["x"],
+                    b["y"],
+                    b["r"],
+                    fw,
+                    fh,
+                    ball_diameter_m=ball_diam_m,
+                    fov_h_deg=fov_h,
+                    pan_deg=pan_world,
+                    tilt_deg=tilt_world,
+                )
+                balls_summary.append(
+                    {
+                        "id": b["id"],
+                        "x": round(b["x"], 1),
+                        "y": round(b["y"], 1),
+                        "r": round(b["r"], 1),
+                        "circularity": b.get("circularity", 0.0),
+                        "x_m": p3d["x_m"],
+                        "y_m": p3d["y_m"],
+                        "z_m": p3d["z_m"],
+                        "depth_m": p3d["depth_m"],
+                    }
+                )
             locked_id = self.locked_id
             lock_source = self.lock_source
             hover_id = self.hover_id
@@ -939,8 +962,9 @@ class RealtimeDashboardRuntime:
         with self._gesture_lock:
             g = dict(self._gesture_state)
 
-        tracker_snap = self.stable_tracker.snapshot()
         return {
+            "server_ts_ms": round(time.time() * 1000.0, 1),
+            "ball_diameter_cm": round(ball_diam_m * 100.0, 1),
             "stream_active": self.stream_active,
             "pi_connected": bool(self._stream_reader.connected) if self._stream_reader is not None else False,
             "pi_host": self.pi_host,
@@ -959,6 +983,8 @@ class RealtimeDashboardRuntime:
             "balls": balls_summary,
             "tracker": {
                 "state": tracker_snap.state.value,
+                "pan_deg": tracker_snap.pan_deg,
+                "tilt_deg": tracker_snap.tilt_deg,
                 "confirm_count": tracker_snap.confirm_count,
                 "confirm_target": tracker_snap.confirm_target,
                 "pan_outside_frames": tracker_snap.pan_outside_frames,
@@ -1311,7 +1337,7 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
         try:
             while True:
                 await ws.send_text(json.dumps(rt.snapshot()))
-                await asyncio.sleep(0.12)
+                await asyncio.sleep(0.06)
         except WebSocketDisconnect:
             pass
         except Exception:
