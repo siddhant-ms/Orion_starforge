@@ -41,9 +41,9 @@ class ProvisionalConfig:
 
     yellow_detector: YellowDetectorConfig = field(default_factory=YellowDetectorConfig)
 
-    # Target physical geometry (6 cm diameter neon yellow ball)
-    ball_diameter_m: float = 0.06
-    ball_radius_m: float = 0.03
+    # Target physical geometry (3-inch diameter yellow ball)
+    ball_diameter_m: float = 0.0762
+    ball_radius_m: float = 0.0381
 
     # Pi Camera Module 3 Wide stream defaults (matching cam_stream.py)
     frame_width: int = 1280

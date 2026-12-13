@@ -11,7 +11,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from core.yellow_mask_tracker import YellowMaskDetector, estimate_ball_3d, isolate_yellow_frame
+from core.yellow_mask_tracker import YellowMaskDetector, isolate_yellow_frame
 from taurus.tracking.stable_tracker import StableBallTracker, load_stable_tracker_config
 
 
@@ -73,28 +73,6 @@ class YellowMaskDetectorTests(unittest.TestCase):
             det.detect_and_isolate(frame, timestamp_seconds=1.0 + i * 0.03)
         avg_ms = (time.perf_counter() - t0) * 1000.0 / 30.0
         self.assertLess(avg_ms, 10.0)
-
-    def test_estimate_ball_3d_6cm_monocular_depth_and_pan_rotation(self) -> None:
-        # At 1280x720 with 102 deg horizontal FOV, fx = 640 / tan(51 deg) ~= 518.26 px.
-        # For a 6 cm (0.06 m) ball at depth 0.50 m, radius = (518.26 * 0.06) / (2 * 0.50) ~= 31.10 px.
-        p_near = estimate_ball_3d(640.0, 360.0, 31.10, 1280, 720, ball_diameter_m=0.06, fov_h_deg=102.0)
-        self.assertAlmostEqual(p_near["depth_m"], 0.50, delta=0.02)
-        self.assertAlmostEqual(p_near["x_m"], 0.0, delta=0.01)
-        self.assertAlmostEqual(p_near["y_m"], 0.0, delta=0.01)
-        self.assertAlmostEqual(p_near["z_m"], -0.50, delta=0.02)
-
-        # Halving apparent radius doubles the estimated depth to ~1.00 m
-        p_far = estimate_ball_3d(640.0, 360.0, 15.55, 1280, 720, ball_diameter_m=0.06, fov_h_deg=102.0)
-        self.assertAlmostEqual(p_far["depth_m"], 1.00, delta=0.03)
-        self.assertAlmostEqual(p_far["z_m"], -1.00, delta=0.03)
-
-        # Panning camera +30 deg to the right puts a centered ball in the +X world quadrant
-        p_panned = estimate_ball_3d(
-            640.0, 360.0, 15.55, 1280, 720,
-            ball_diameter_m=0.06, fov_h_deg=102.0, pan_deg=30.0, tilt_deg=0.0,
-        )
-        self.assertAlmostEqual(p_panned["x_m"], 0.50, delta=0.03)
-        self.assertAlmostEqual(p_panned["z_m"], -0.866, delta=0.03)
 
 
 if __name__ == "__main__":

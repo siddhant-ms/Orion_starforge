@@ -219,160 +219,6 @@ export function createView3D(containerEl, hudEls = {}) {
   buildOriginAxes(scene);
   const rig = buildCameraRig(scene);
 
-  // Live 3D yellow ball entities + vertical drop-lines + floor rings + camera sightline ray
-  const ballGroup = new THREE.Group();
-  scene.add(ballGroup);
-
-  const sharedSphereGeo = new THREE.SphereGeometry(0.045, 28, 20);
-  const sharedRingGeo = new THREE.RingGeometry(0.055, 0.072, 32);
-  sharedRingGeo.rotateX(-Math.PI / 2);
-
-  const rayPositions = new Float32Array([0, 0, 0, 0, 0, -1]);
-  const rayGeo = new THREE.BufferGeometry();
-  rayGeo.setAttribute('position', new THREE.BufferAttribute(rayPositions, 3));
-  const sightline = new THREE.Line(
-    rayGeo,
-    new THREE.LineBasicMaterial({ color: 0xffe600, transparent: true, opacity: 0.72 })
-  );
-  sightline.visible = false;
-  scene.add(sightline);
-
-  const ballEntries = new Map(); // id -> { group, sphere, mat, floorRing, dropLine, dropGeo, label, labelText, targetPos, currentPos, locked }
-
-  function createBallEntry(id) {
-    const group = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xeaff00,
-      emissive: 0x99aa00,
-      emissiveIntensity: 0.55,
-      roughness: 0.32,
-      metalness: 0.08,
-    });
-    const sphere = new THREE.Mesh(sharedSphereGeo, mat);
-    group.add(sphere);
-
-    const floorRing = new THREE.Mesh(
-      sharedRingGeo,
-      new THREE.MeshBasicMaterial({ color: 0xeaff00, transparent: true, opacity: 0.75, side: THREE.DoubleSide })
-    );
-    group.add(floorRing);
-
-    const dropGeo = new THREE.BufferGeometry();
-    dropGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, 0, 0, 0]), 3));
-    const dropLine = new THREE.Line(
-      dropGeo,
-      new THREE.LineBasicMaterial({ color: 0xeaff00, transparent: true, opacity: 0.55 })
-    );
-    group.add(dropLine);
-
-    const label = makeTextSprite(`${id}`, '#f7ff6b', 24, 0.095);
-    group.add(label);
-
-    ballGroup.add(group);
-    return {
-      group,
-      sphere,
-      mat,
-      floorRing,
-      dropLine,
-      dropGeo,
-      label,
-      labelText: id,
-      targetPos: new THREE.Vector3(0, 0.1, -1),
-      currentPos: null,
-      locked: false,
-    };
-  }
-
-  function updateEntryVisuals(entry, pos) {
-    entry.sphere.position.copy(pos);
-    entry.floorRing.position.set(pos.x, 0.004, pos.z);
-    entry.label.position.set(pos.x, pos.y + 0.11, pos.z);
-
-    const arr = entry.dropGeo.attributes.position.array;
-    arr[0] = pos.x;
-    arr[1] = pos.y;
-    arr[2] = pos.z;
-    arr[3] = pos.x;
-    arr[4] = 0.004;
-    arr[5] = pos.z;
-    entry.dropGeo.attributes.position.needsUpdate = true;
-  }
-
-  let primaryBallId = null;
-
-  function setBalls(balls = [], lockedId = null) {
-    const activeIds = new Set();
-    primaryBallId = null;
-
-    for (const b of balls) {
-      if (b.x_m == null || b.y_m == null || b.z_m == null) continue;
-      const id = String(b.id || 'YELLOW');
-      activeIds.add(id);
-
-      const isLocked = lockedId != null && id === String(lockedId);
-      if (isLocked || primaryBallId === null) {
-        primaryBallId = id;
-      }
-
-      let entry = ballEntries.get(id);
-      if (!entry) {
-        entry = createBallEntry(id);
-        ballEntries.set(id, entry);
-      }
-
-      // Lift slightly (+0.22m camera height above floor) so balls hover cleanly over the floor grid
-      const worldY = Math.max(0.05, Number(b.y_m) + 0.22);
-      entry.targetPos.set(Number(b.x_m), worldY, Number(b.z_m));
-      if (entry.currentPos === null) {
-        entry.currentPos = entry.targetPos.clone();
-        updateEntryVisuals(entry, entry.currentPos);
-      }
-
-      entry.locked = isLocked;
-      if (isLocked) {
-        entry.mat.color.setHex(0x4ade80);
-        entry.mat.emissive.setHex(0x16a34a);
-        entry.floorRing.material.color.setHex(0x4ade80);
-        entry.dropLine.material.color.setHex(0x4ade80);
-      } else {
-        entry.mat.color.setHex(0xeaff00);
-        entry.mat.emissive.setHex(0x99aa00);
-        entry.floorRing.material.color.setHex(0xeaff00);
-        entry.dropLine.material.color.setHex(0xeaff00);
-      }
-
-      const depthVal = b.depth_m != null ? Number(b.depth_m).toFixed(2) : Math.abs(Number(b.z_m)).toFixed(2);
-      const nextLabel = `${isLocked ? 'LOCK ' : ''}${depthVal}m`;
-      if (entry.labelText !== nextLabel) {
-        entry.group.remove(entry.label);
-        entry.label.material.map?.dispose();
-        entry.label.material.dispose();
-        entry.label = makeTextSprite(nextLabel, isLocked ? '#86efac' : '#f7ff6b', 24, 0.095);
-        entry.labelText = nextLabel;
-        entry.group.add(entry.label);
-        updateEntryVisuals(entry, entry.currentPos);
-      }
-    }
-
-    for (const [id, entry] of ballEntries.entries()) {
-      if (!activeIds.has(id)) {
-        ballGroup.remove(entry.group);
-        entry.dropGeo.dispose();
-        entry.mat.dispose();
-        entry.floorRing.material.dispose();
-        entry.dropLine.material.dispose();
-        entry.label.material.map?.dispose();
-        entry.label.material.dispose();
-        ballEntries.delete(id);
-      }
-    }
-
-    if (hudEls.empty) {
-      hudEls.empty.style.display = activeIds.size > 0 ? 'none' : 'block';
-    }
-  }
-
   let visible = false;
   let rafId = 0;
   let frameCount = 0;
@@ -394,8 +240,7 @@ export function createView3D(containerEl, hudEls = {}) {
   }
 
   function setCameraAngles(panDeg, tiltDeg) {
-    // Three.js camera looks down -Z; +panDeg (turn right) = negative rotation around +Y
-    rig.panGroup.rotation.y = -THREE.MathUtils.degToRad(Number(panDeg) || 0);
+    rig.panGroup.rotation.y = THREE.MathUtils.degToRad(Number(panDeg) || 0);
     rig.tiltGroup.rotation.x = THREE.MathUtils.degToRad(Number(tiltDeg) || 0);
   }
 
@@ -417,32 +262,6 @@ export function createView3D(containerEl, hudEls = {}) {
   function animate(now) {
     rafId = requestAnimationFrame(animate);
     if (!visible) return;
-
-    // Smoothly interpolate 3D yellow spheres & update sightline ray to primary/locked ball
-    let rayTarget = null;
-    for (const [id, entry] of ballEntries.entries()) {
-      if (entry.currentPos) {
-        entry.currentPos.lerp(entry.targetPos, 0.35);
-        updateEntryVisuals(entry, entry.currentPos);
-        if (id === primaryBallId) {
-          rayTarget = entry.currentPos;
-        }
-      }
-    }
-    if (rayTarget) {
-      const rArr = rayGeo.attributes.position.array;
-      rArr[0] = 0;
-      rArr[1] = 0.08;
-      rArr[2] = 0;
-      rArr[3] = rayTarget.x;
-      rArr[4] = rayTarget.y;
-      rArr[5] = rayTarget.z;
-      rayGeo.attributes.position.needsUpdate = true;
-      sightline.visible = true;
-    } else {
-      sightline.visible = false;
-    }
-
     controls.update();
     renderer.render(scene, camera);
 
@@ -488,7 +307,6 @@ export function createView3D(containerEl, hudEls = {}) {
     resize,
     resetView,
     setCameraAngles,
-    setBalls,
     updateHud,
   };
 }

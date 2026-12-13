@@ -163,9 +163,7 @@ class RealtimeSystemTests(unittest.TestCase):
             self.assertIn("/static/vendor/three/three.module.min.js", r_home.text)
 
             # Verify offline static Three.js & 3D scene assets are served locally
-            r_v3d = client.get("/static/view3d.js")
-            self.assertEqual(r_v3d.status_code, 200)
-            self.assertIn("setBalls", r_v3d.text)
+            self.assertEqual(client.get("/static/view3d.js").status_code, 200)
             self.assertEqual(client.get("/static/vendor/three/three.module.min.js").status_code, 200)
             self.assertEqual(client.get("/static/vendor/three/OrbitControls.js").status_code, 200)
 
@@ -189,9 +187,6 @@ class RealtimeSystemTests(unittest.TestCase):
             self.assertEqual(state["gimbal"]["pan_limit_deg"], 90.0)
             self.assertEqual(state["gimbal"]["tilt_limit_deg"], 90.0)
             self.assertEqual(state["detector"]["confirm_frames"], 1)
-            self.assertEqual(state["ball_diameter_cm"], 6.0)
-            self.assertIn("pan_deg", state["tracker"])
-            self.assertIn("tilt_deg", state["tracker"])
 
             # Detector tuning endpoint
             res = client.post(

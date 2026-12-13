@@ -42,58 +42,6 @@ class YellowMaskConfig:
     track_ttl_s: float = 0.55
 
 
-def estimate_ball_3d(
-    cx: float,
-    cy: float,
-    radius_px: float,
-    frame_w: int,
-    frame_h: int,
-    *,
-    ball_diameter_m: float = 0.06,
-    fov_h_deg: float = 102.0,
-    pan_deg: float = 0.0,
-    tilt_deg: float = 0.0,
-) -> dict[str, float]:
-    """Monocular pinhole 3D position & depth estimate for a sphere of known diameter (default 6 cm).
-
-    Returns Three.js world coordinates (+X right, +Y up, -Z forward) rotated by current pan/tilt.
-    """
-    fw = max(1.0, float(frame_w))
-    fh = max(1.0, float(frame_h))
-    fx = (fw * 0.5) / max(1e-4, math.tan(math.radians(fov_h_deg * 0.5)))
-
-    apparent_diam_px = max(2.0, 2.0 * float(radius_px))
-    depth_m = (fx * float(ball_diameter_m)) / apparent_diam_px
-    depth_m = max(0.10, min(6.0, depth_m))
-
-    x_cam = ((float(cx) - fw * 0.5) / fx) * depth_m
-    y_cam = -((float(cy) - fh * 0.5) / fx) * depth_m
-    z_cam = -depth_m
-
-    # Rotate camera-space point into world frame: tilt around +X, then pan around -Y (+pan = right)
-    pitch = math.radians(float(tilt_deg))
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    x1 = x_cam
-    y1 = y_cam * cp - z_cam * sp
-    z1 = y_cam * sp + z_cam * cp
-
-    yaw = -math.radians(float(pan_deg))
-    cyaw, syaw = math.cos(yaw), math.sin(yaw)
-    x_w = x1 * cyaw + z1 * syaw
-    y_w = y1
-    z_w = -x1 * syaw + z1 * cyaw
-
-    return {
-        "x_m": round(x_w, 3),
-        "y_m": round(y_w, 3),
-        "z_m": round(z_w, 3),
-        "depth_m": round(depth_m, 3),
-        "x_cam": round(x_cam, 3),
-        "y_cam": round(y_cam, 3),
-        "z_cam": round(z_cam, 3),
-    }
-
-
 def isolate_yellow_frame(
     frame_bgr: np.ndarray,
     hsv_lower: tuple[int, int, int] = (21, 115, 100),
