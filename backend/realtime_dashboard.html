@@ -593,7 +593,7 @@
             Click <strong>Enable Gesture</strong> to turn on the webcam.<br />
             Left Index: Magnetic Pointer<br />
             Right Fist: Lock onto Ball (Open to Unlock)<br />
-            Right Index Circle (Hold): Send Trigger
+            Right Hand Open-Close x3: Slow Field Scan (15° Pan + Tilt)
           </div>
         </div>
         <div class="card-foot">
@@ -646,6 +646,7 @@
             <button id="btn-inv-tilt">Invert Tilt: OFF</button>
             <button id="btn-test-pan">Test Pan Sweep</button>
             <button id="btn-test-tilt">Test Tilt Sweep</button>
+            <button id="btn-field-scan" class="primary" style="grid-column: span 2;">Scan Field (15° Pan + Tilt)</button>
           </div>
         </div>
       </div>
@@ -728,12 +729,10 @@
       const gDetail = document.getElementById("gesture-detail-lbl");
       if (s.gesture_active) {
         const lStr = s.gesture.left_detected ? "LEFT-POINTER" : "L: none";
-        const pct = Math.round((s.gesture.circle_progress || 0) * 100);
-        const rStr = s.gesture.right_detected
-          ? (s.gesture.index_only
-              ? (pct > 0 ? `R-CIRCLE (${pct}%)` : "R-CIRCLE")
-              : (s.gesture.right_fist ? "R-FIST (LOCK)" : "R-OPEN"))
-          : "R: none";
+        const cyc = s.gesture.scan_pulse_cycles || 0;
+        const steps = s.gesture.scan_pulse_steps || 0;
+        const rBase = s.gesture.right_detected ? (s.gesture.right_fist ? "R-FIST (LOCK)" : "R-OPEN") : "R: none";
+        const rStr = steps >= 2 ? `${rBase} · SCAN ${cyc}/3` : rBase;
         gHead.textContent = `${s.gesture_fps.toFixed(0)} FPS`;
         gDetail.textContent = `${lStr} · ${rStr}`;
       } else {
@@ -766,6 +765,15 @@
       const bInvT = document.getElementById("btn-inv-tilt");
       bInvT.textContent = `Invert Tilt: ${s.gimbal.invert_tilt ? "ON" : "OFF"}`;
       bInvT.classList.toggle("active", s.gimbal.invert_tilt);
+
+      const bScan = document.getElementById("btn-field-scan");
+      if (s.gimbal.scan_running) {
+        bScan.textContent = `Stop Field Scan (${s.gimbal.scan_status || "Scanning..."})`;
+        bScan.classList.add("active");
+      } else {
+        bScan.textContent = "Scan Field (15° Pan + Tilt)";
+        bScan.classList.remove("active");
+      }
 
       // Telemetry
       document.getElementById("g-angles").textContent = `${fmtSigned(s.gimbal.pan_deg)}° / ${fmtSigned(s.gimbal.tilt_deg)}°`;
@@ -906,6 +914,13 @@
     document.getElementById("btn-exit-track").addEventListener("click", () => postJson("/api/gimbal/calibrate", { exit_track_enabled: !(latestState?.exit_track_enabled) }));
     document.getElementById("btn-test-pan").addEventListener("click", () => runGimbal("/api/gimbal/test", { axis: "pan" }, "Running smooth Pan calibration sweep..."));
     document.getElementById("btn-test-tilt").addEventListener("click", () => runGimbal("/api/gimbal/test", { axis: "tilt" }, "Running smooth Tilt calibration sweep..."));
+    document.getElementById("btn-field-scan").addEventListener("click", () => {
+      if (latestState?.gimbal?.scan_running) {
+        runGimbal("/api/gimbal/scan/stop", {}, "Stopped field scan.");
+      } else {
+        runGimbal("/api/gimbal/scan/start", {}, "Started slow 15° pan + tilt field scan...");
+      }
+    });
   </script>
   <script type="module">
     import { createView3D } from "/static/view3d.js";

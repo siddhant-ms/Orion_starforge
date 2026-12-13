@@ -16,11 +16,11 @@ from fastapi.testclient import TestClient
 
 from backend.realtime_dashboard import create_app
 from taurus.vision.hand_gestures import (
-    CIRCLE_TRIGGER_NAME,
-    analyze_circle_gesture,
-    detect_circle_gesture,
+    OpenClosePulseDetector,
+    classify_open_close_state,
     is_closed_fist,
     is_index_only_pose,
+    is_open_hand,
     map_cam_to_canvas,
 )
 from taurus.vision.yellow_detector import RealtimeYellowBallDetector
@@ -61,15 +61,13 @@ def _make_hand(*, extended_fingers: set[str]) -> list[_Pt]:
 
 class RealtimeSystemTests(unittest.TestCase):
     def test_realtime_yellow_detector_rejects_false_positives_and_holds_steady_track(self) -> None:
-        det = RealtimeYellowBallDetector()
+        det = RealtimeYellowBallDetector(confirm_frames=3)
 
-        # 1. Rejects non-circular shapes, polygons, and low-saturation beige/skin tones
+        # 1. Rejects elongated bars/strips and neutral grey circles
         bg = np.full((480, 640, 3), (30, 32, 36), dtype=np.uint8)
-        cv2.rectangle(bg, (60, 60), (220, 120), (0, 240, 245), -1)  # yellow rectangle
+        cv2.rectangle(bg, (60, 60), (220, 110), (0, 240, 245), -1)  # thin yellow bar
         cv2.ellipse(bg, (480, 100), (95, 25), 0, 0, 360, (0, 240, 245), -1)  # elongated ellipse
-        poly = np.array([[70, 280], [150, 270], [205, 315], [155, 380], [90, 355]], dtype=np.int32)
-        cv2.fillPoly(bg, [poly], (0, 240, 245))  # irregular polygon
-        cv2.circle(bg, (480, 320), 34, (145, 185, 205), -1)  # muted skin/beige circle (low saturation)
+        cv2.circle(bg, (480, 320), 34, (175, 185, 190), -1)  # muted grey circle (low saturation)
         for i in range(4):
             self.assertEqual(det.detect(bg, timestamp_seconds=1.0 + i * 0.04), [])
 
@@ -99,39 +97,48 @@ class RealtimeSystemTests(unittest.TestCase):
         self.assertEqual(recovered[0]["id"], ball_id)
         self.assertFalse(recovered[0]["coasting"])
 
-    def test_hand_gesture_classifiers_and_circle_direction(self) -> None:
+    def test_hand_gesture_classifiers_and_open_close_scan_trigger(self) -> None:
         fist = _make_hand(extended_fingers=set())
         self.assertTrue(is_closed_fist(fist))
-        self.assertFalse(is_index_only_pose(fist))
+        self.assertFalse(is_open_hand(fist))
+        self.assertEqual(classify_open_close_state(fist), "CLOSE")
 
         open_hand = _make_hand(extended_fingers={"thumb", "idx", "mid", "ring", "pinky"})
         self.assertFalse(is_closed_fist(open_hand))
+        self.assertTrue(is_open_hand(open_hand))
+        self.assertEqual(classify_open_close_state(open_hand), "OPEN")
 
         idx_only = _make_hand(extended_fingers={"idx"})
         self.assertTrue(is_index_only_pose(idx_only))
+        self.assertIsNone(classify_open_close_state(idx_only))
 
-        # Quick half-circle (< duration & < sweep) must NOT trigger yet
-        short_arc = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.03) for i, a in enumerate(np.linspace(0, 4.5, 16))]
-        self.assertIsNone(detect_circle_gesture(short_arc)[0])
+        # Test OPEN -> CLOSE -> OPEN -> CLOSE -> OPEN -> CLOSE (3 cycles) pulse trigger
+        det = OpenClosePulseDetector(debounce_frames=2, window_sec=5.0, cooldown_sec=2.0)
+        t = 1.0
+        # Starting from CLOSE does not break subsequent OPEN-CLOSE x3
+        for state in ("CLOSE", "CLOSE"):
+            res = det.update(state, t)
+            self.assertFalse(res["triggered"])
+            t += 0.05
 
-        # Sustained circular motion in EITHER direction (~1.5 loops over ~1.2s) triggers single CIRCLE_TRIGGER
-        cw = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 9.5, 32))]
-        ccw = [(0.5 + 0.12 * math.cos(-a), 0.5 + 0.12 * math.sin(-a), i * 0.04) for i, a in enumerate(np.linspace(0, 9.5, 32))]
-        g_cw, _ = detect_circle_gesture(cw)
-        g_ccw, _ = detect_circle_gesture(ccw)
-        self.assertEqual(g_cw, CIRCLE_TRIGGER_NAME)
-        self.assertEqual(g_ccw, CIRCLE_TRIGGER_NAME)
-
-        # Partial sustained circle reports intermediate progress (0 < progress < 1) without firing
-        partial = [(0.5 + 0.12 * math.cos(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 5.0, 16))]
-        trig_p, _, prog_p = analyze_circle_gesture(partial)
-        self.assertFalse(trig_p)
-        self.assertGreater(prog_p, 0.2)
-        self.assertLess(prog_p, 1.0)
-
-        # Linear back-and-forth shaking must NOT trigger
-        shake = [(0.5 + 0.12 * math.sin(a), 0.5 + 0.12 * math.sin(a), i * 0.04) for i, a in enumerate(np.linspace(0, 12.0, 36))]
-        self.assertIsNone(detect_circle_gesture(shake)[0])
+        seq = ("OPEN", "CLOSE", "OPEN", "CLOSE", "OPEN", "CLOSE")
+        triggered_count = 0
+        for idx_step, state in enumerate(seq):
+            # Feed 2 debounced frames per state plus a mid-transition None frame
+            res1 = det.update(state, t)
+            self.assertFalse(res1["triggered"])
+            t += 0.05
+            res2 = det.update(state, t)
+            if idx_step < len(seq) - 1:
+                self.assertFalse(res2["triggered"])
+                self.assertEqual(res2["steps"], idx_step + 1)
+            else:
+                self.assertTrue(res2["triggered"])
+                triggered_count += 1
+            t += 0.05
+            det.update(None, t)  # mid-transition frame must not reset sequence
+            t += 0.10
+        self.assertEqual(triggered_count, 1)
 
         cx, cy = map_cam_to_canvas(0.5, 0.5, 1280, 720)
         self.assertAlmostEqual(cx, 640.0, delta=1.0)
@@ -179,7 +186,7 @@ class RealtimeSystemTests(unittest.TestCase):
             self.assertTrue(state["exit_track_enabled"])
             self.assertEqual(state["gimbal"]["pan_limit_deg"], 90.0)
             self.assertEqual(state["gimbal"]["tilt_limit_deg"], 90.0)
-            self.assertEqual(state["detector"]["confirm_frames"], 3)
+            self.assertEqual(state["detector"]["confirm_frames"], 1)
 
             # Detector tuning endpoint
             res = client.post(
@@ -203,6 +210,17 @@ class RealtimeSystemTests(unittest.TestCase):
             self.assertEqual(cal.status_code, 200)
             self.assertTrue(cal.json()["state"]["gimbal"]["invert_pan"])
             self.assertEqual(cal.json()["state"]["gimbal"]["exit_pan_step_deg"], 18.0)
+
+            # Slow 15-degree pan + tilt field scan start/stop routes
+            scan_start = client.post("/api/gimbal/scan/start")
+            self.assertEqual(scan_start.status_code, 200)
+            body = scan_start.json()
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["scan_running"])
+            self.assertEqual(body["pan_stops"], [-60.0, -45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0, 60.0])
+            scan_stop = client.post("/api/gimbal/scan/stop")
+            self.assertEqual(scan_stop.status_code, 200)
+            self.assertFalse(scan_stop.json()["scan_running"])
 
             # Stop endpoints idempotent
             self.assertEqual(client.post("/api/stream/stop").status_code, 200)

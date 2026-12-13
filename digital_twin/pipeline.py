@@ -82,55 +82,74 @@ class CustomPiStreamReader(threading.Thread):
         while not self._stop.is_set():
             conn: http.client.HTTPConnection | None = None
             try:
-                conn = http.client.HTTPConnection(self.host, self.port, timeout=4.0)
+                # Resolve once per reconnect to avoid repeated mDNS stalls on Windows
+                resolved_ip = socket.gethostbyname(self.host)
+                conn = http.client.HTTPConnection(resolved_ip, self.port, timeout=2.5)
                 conn.connect()
                 if conn.sock is not None:
                     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    conn.sock.settimeout(4.0)
-                conn.request("GET", self.path, headers={"Connection": "close"})
+                    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+                    conn.sock.settimeout(3.0)
+                conn.request("GET", self.path, headers={"Host": self.host, "Connection": "close"})
                 resp = conn.getresponse()
                 if resp.status != 200:
                     raise RuntimeError(f"Pi stream HTTP {resp.status} {resp.reason}")
 
                 self.connected = True
                 self.last_error = None
-                fp = resp.fp
+                sock = conn.sock
+                buf = bytearray()
 
+                # Read large chunks directly and ALWAYS jump to the LAST complete JPEG frame
+                # in the buffer (skipping any stale frames that piled up during Wi-Fi jitter!)
                 while not self._stop.is_set():
-                    # Scan for boundary line ("--FRAME")
-                    line = fp.readline()
-                    if not line:
+                    chunk = sock.recv(65536) if sock is not None else resp.read(32768)
+                    if not chunk:
                         raise ConnectionError("Pi stream closed")
-                    if not line.startswith(b"--FRAME"):
-                        continue
+                    buf.extend(chunk)
 
-                    headers: dict[str, str] = {}
+                    latest_jpeg: bytes | None = None
+                    latest_headers: dict[str, str] = {}
+
                     while True:
-                        hline = fp.readline()
-                        if not hline:
-                            raise ConnectionError("Pi stream EOF in headers")
-                        if hline in (b"\r\n", b"\n"):
+                        soi = buf.find(b"\xff\xd8")
+                        if soi == -1:
+                            if len(buf) > 512:
+                                del buf[:-512]
                             break
-                        if b":" in hline:
-                            k, v = hline.decode("ascii", errors="ignore").split(":", 1)
-                            headers[k.strip().lower()] = v.strip()
+                        eoi = buf.find(b"\xff\xd9", soi + 2)
+                        if eoi == -1:
+                            if len(buf) > 2_000_000:
+                                buf.clear()
+                            break
 
-                    content_len = int(headers.get("content-length", "0"))
-                    if content_len <= 0 or content_len > 3_000_000:
+                        # Parse optional --FRAME headers just before SOI (for pan/tilt telemetry)
+                        hdr_start = buf.rfind(b"--FRAME", 0, soi)
+                        if hdr_start != -1:
+                            hdr_raw = bytes(buf[hdr_start:soi]).decode("ascii", errors="ignore")
+                            parsed: dict[str, str] = {}
+                            for hline in hdr_raw.splitlines():
+                                if ":" in hline:
+                                    k, v = hline.split(":", 1)
+                                    parsed[k.strip().lower()] = v.strip()
+                            latest_headers = parsed
+
+                        latest_jpeg = bytes(buf[soi : eoi + 2])
+                        del buf[: eoi + 2]
+
+                    if latest_jpeg is None:
                         continue
 
-                    jpeg = self._read_exact(fp, content_len)
                     rx_wall_ms = time.time() * 1000.0
                     rx_mono_s = time.monotonic()
-
-                    sensor_ts_ms = float(headers.get("x-timestamp-ms", str(rx_wall_ms)))
-                    pan_deg = float(headers.get("x-pan-deg", "0.0"))
-                    tilt_deg = float(headers.get("x-tilt-deg", "0.0"))
+                    sensor_ts_ms = float(latest_headers.get("x-timestamp-ms", str(rx_wall_ms)))
+                    pan_deg = float(latest_headers.get("x-pan-deg", "0.0"))
+                    tilt_deg = float(latest_headers.get("x-tilt-deg", "0.0"))
 
                     with self._cond:
                         self._seq += 1
                         self._latest = FramePacket(
-                            jpeg=jpeg,
+                            jpeg=latest_jpeg,
                             sensor_ts_ms=sensor_ts_ms,
                             rx_mono_s=rx_mono_s,
                             rx_wall_ms=rx_wall_ms,
@@ -149,7 +168,7 @@ class CustomPiStreamReader(threading.Thread):
                 self.connected = False
                 self.last_error = str(exc)
                 self.capture_fps = 0.0
-                time.sleep(0.4)
+                time.sleep(0.35)
             finally:
                 if conn is not None:
                     try:

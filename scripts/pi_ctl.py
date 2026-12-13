@@ -61,6 +61,7 @@ def cmd_start(backend: str = "gpio") -> int:
         print(f"[pi_ctl] Synced cam_stream.py -> {PI_HOST}:{REMOTE_CAM_SCRIPT}")
 
         remote_cmd = (
+            f"sudo -n iw wlan0 set power_save off 2>/dev/null || true; "
             f"pkill -x python3 2>/dev/null || true; sleep 1; "
             f"nohup python3 -u {REMOTE_CAM_SCRIPT} --servo-backend {backend} "
             f">{REMOTE_LOG} 2>&1 </dev/null & sleep 3; tail -n 12 {REMOTE_LOG}"

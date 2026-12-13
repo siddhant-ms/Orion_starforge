@@ -41,6 +41,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.yellow_mask_tracker import YellowMaskConfig, YellowMaskDetector
 from digital_twin.pipeline import CustomPiStreamReader
 from taurus.config import provisional_config
 from taurus.tracking.boundary_tracker import AsyncPiServoSender, BoundaryPanTiltController
@@ -56,7 +57,6 @@ from taurus.vision.hand_gestures import (
     find_ball_under_cursor,
     resolve_locked_ball,
 )
-from taurus.vision.yellow_detector import RealtimeYellowBallDetector
 
 DASHBOARD_HTML = Path(__file__).resolve().parent / "realtime_dashboard.html"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -175,19 +175,7 @@ class RealtimeDashboardRuntime:
 
         self.cfg = provisional_config()
         self.tracker_cfg = load_stable_tracker_config()
-        self.detector = RealtimeYellowBallDetector(
-            hsv_lower=self.tracker_cfg.hsv_lower,
-            hsv_upper=self.tracker_cfg.hsv_upper,
-            min_area_px=self.tracker_cfg.min_area_px,
-            min_circularity=self.tracker_cfg.min_circularity,
-            min_solidity=self.tracker_cfg.min_solidity,
-            min_extent=self.tracker_cfg.min_extent,
-            max_extent=self.tracker_cfg.max_extent,
-            min_fill_ratio=self.tracker_cfg.min_fill_ratio,
-            min_aspect_ratio=self.tracker_cfg.min_aspect_ratio,
-            min_radius_px=self.tracker_cfg.min_radius_px,
-            max_radius_px=self.tracker_cfg.max_radius_px,
-        )
+        self.detector = YellowMaskDetector(YellowMaskConfig())
         self.servo_sender = AsyncPiServoSender(self.pi_host, self.pi_servo_port, enabled=True)
         # Evidence-gated 4-state tracker (TRACKING / CHECKING / FOLLOWING / HOLDING)
         self.stable_tracker = StableBallTracker(config=self.tracker_cfg, sender=self.servo_sender)
@@ -224,6 +212,9 @@ class RealtimeDashboardRuntime:
         self.pan_attached = False
         self.tilt_attached = False
         self._test_running = False
+        self._scan_running = False
+        self._scan_stop = threading.Event()
+        self._scan_status = ""
 
         # Tracking / Lock state
         self._lock = threading.Lock()
@@ -245,10 +236,13 @@ class RealtimeDashboardRuntime:
             "right_detected": False,
             "pointer_active": False,
             "index_only_active": False,
+            "scan_pulse_steps": 0,
+            "scan_pulse_cycles": 0,
+            "scan_pulse_progress": 0.0,
             "cursor_pt": None,
             "right_fist_latched": False,
-            "last_circle_text": "",
-            "last_circle_until": 0.0,
+            "last_trigger_text": "",
+            "last_trigger_until": 0.0,
         }
 
         self.events: deque[dict[str, Any]] = deque(maxlen=40)
@@ -511,11 +505,109 @@ class RealtimeDashboardRuntime:
         return {"ok": ok, "ack": ack, "message": "" if ok else "Pi servo not responding — click Start Pi first"}
 
     def jog_gimbal(self, d_pan_deg: float, d_tilt_deg: float) -> dict[str, Any]:
+        if self._scan_running:
+            self.stop_field_scan(reason="Cancelled by manual jog")
         dp = -float(d_pan_deg) if self.boundary_ctrl.invert_pan else float(d_pan_deg)
         dt = -float(d_tilt_deg) if self.boundary_ctrl.invert_tilt else float(d_tilt_deg)
         res = self.send_gimbal_cmd({"type": "delta", "d_pan_deg": round(dp, 2), "d_tilt_deg": round(dt, 2), "zone": "MANUAL_JOG"})
         self._log_event("gimbal", f"Manual jog d_pan={dp:+.1f}° d_tilt={dt:+.1f}°")
         return res
+
+    def stop_field_scan(self, reason: str = "Stopped field scan") -> dict[str, Any]:
+        was_running = self._scan_running
+        self._scan_stop.set()
+        self._scan_status = ""
+        if was_running:
+            self._log_event("scan", reason)
+        return {"ok": True, "scan_running": False, "was_running": was_running}
+
+    def start_field_scan(
+        self,
+        pan_step_deg: float = 15.0,
+        tilt_look_deg: float = 25.0,
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        """Slowly scan the field in 15-degree pan steps, tilting up/down/level to look around at each stop."""
+        if self._scan_running:
+            return {"ok": False, "message": "Field scan already in progress", "scan_running": True}
+        if self._test_running:
+            return {"ok": False, "message": "Calibration sweep in progress", "scan_running": False}
+
+        step = max(5.0, min(30.0, float(pan_step_deg)))
+        max_pan = min(60.0, float(self.pan_limit_deg))
+        n_steps = max(1, int(max_pan // step))
+        pan_stops = [round(-n_steps * step + i * step, 1) for i in range(2 * n_steps + 1)]
+        look_tilt = round(min(float(tilt_look_deg), float(self.tilt_limit_deg) * 0.55), 1)
+
+        self._scan_stop.clear()
+        self._scan_running = True
+
+        def _move_world(pan_w: float, tilt_w: float, zone: str) -> None:
+            hw_pan = -pan_w if self.boundary_ctrl.invert_pan else pan_w
+            hw_tilt = -tilt_w if self.boundary_ctrl.invert_tilt else tilt_w
+            self.send_gimbal_cmd(
+                {
+                    "type": "move",
+                    "pan_deg": round(hw_pan, 1),
+                    "tilt_deg": round(hw_tilt, 1),
+                    "zone": zone,
+                }
+            )
+
+        def _wait(seconds: float) -> bool:
+            return self._scan_stop.wait(timeout=max(0.05, seconds))
+
+        def _worker() -> None:
+            try:
+                self._log_event(
+                    "scan",
+                    f"Started slow field scan ({source}): pan {pan_stops[0]:+.0f}°..{pan_stops[-1]:+.0f}° "
+                    f"in {step:.0f}° steps, tilt ±{look_tilt:.0f}°",
+                )
+                self.stable_tracker.reset()
+
+                for idx, pan_w in enumerate(pan_stops):
+                    if self._scan_stop.is_set():
+                        break
+
+                    # 1. Pan to the next 15-degree stop (one servo at a time, tilt level)
+                    self._scan_status = f"Pan {pan_w:+.0f}° ({idx + 1}/{len(pan_stops)})"
+                    _move_world(pan_w, 0.0, "FIELD_SCAN_PAN")
+                    if _wait(1.35 if idx == 0 else 0.85):
+                        break
+
+                    # 2. Tilt up, pause to look around
+                    self._scan_status = f"Pan {pan_w:+.0f}° · Tilt +{look_tilt:.0f}°"
+                    _move_world(pan_w, look_tilt, "FIELD_SCAN_TILT_UP")
+                    if _wait(0.95):
+                        break
+
+                    # 3. Tilt down, pause to look around
+                    self._scan_status = f"Pan {pan_w:+.0f}° · Tilt -{look_tilt:.0f}°"
+                    _move_world(pan_w, -look_tilt, "FIELD_SCAN_TILT_DOWN")
+                    if _wait(1.15):
+                        break
+
+                    # 4. Return tilt to level before advancing to the next 15-degree pan step
+                    self._scan_status = f"Pan {pan_w:+.0f}° · Level"
+                    _move_world(pan_w, 0.0, "FIELD_SCAN_LEVEL")
+                    if _wait(0.80):
+                        break
+
+                if not self._scan_stop.is_set():
+                    self._scan_status = "Returning to center"
+                    _move_world(0.0, 0.0, "FIELD_SCAN_HOME")
+                    _wait(1.10)
+                    self.send_gimbal_cmd({"type": "detach"})
+                    self._log_event("scan", "Completed slow field scan and detached servos")
+                else:
+                    self.send_gimbal_cmd({"type": "detach"})
+            finally:
+                self._scan_running = False
+                self._scan_status = ""
+
+        threading.Thread(target=_worker, daemon=True, name="gimbal-field-scan").start()
+        return {"ok": True, "scan_running": True, "pan_stops": pan_stops, "tilt_look_deg": look_tilt}
 
     def run_calibration_sweep(self, axis: str = "pan") -> dict[str, Any]:
         if self._test_running:
@@ -574,31 +666,39 @@ class RealtimeDashboardRuntime:
                     locked_id=self.locked_id,
                 )
 
-                circle_txt = ""
-                circle_until = 0.0
-                if res["circle_gesture"] is not None:
-                    gesture_name, sweep_rad = res["circle_gesture"]
-                    circle_txt = f"{gesture_name} ({sweep_rad:.2f} rad)"
-                    circle_until = now_m + 1.8
-                    self._log_event(
-                        "gesture",
-                        f"Circle gesture trigger: {circle_txt}",
-                        {"gesture": gesture_name, "sweep_rad": sweep_rad, "locked_id": self.locked_id},
-                    )
+                trig_txt = ""
+                trig_until = 0.0
+                if res.get("scan_trigger") is not None:
+                    gesture_name = res["scan_trigger"]
+                    if self._scan_running:
+                        trig_txt = "SCAN CANCELLED (OPEN-CLOSE x3)"
+                        trig_until = now_m + 2.0
+                        self.stop_field_scan(reason="Cancelled field scan via open-close x3 gesture")
+                    else:
+                        trig_txt = "FIELD SCAN STARTED (OPEN-CLOSE x3)"
+                        trig_until = now_m + 2.2
+                        self._log_event(
+                            "gesture",
+                            "Open-Close x3 gesture -> starting 15° pan + tilt field scan",
+                            {"gesture": gesture_name, "locked_id": self.locked_id},
+                        )
+                        self.start_field_scan(source="gesture")
 
                 with self._gesture_lock:
-                    prev_txt = self._gesture_state.get("last_circle_text", "")
-                    prev_until = self._gesture_state.get("last_circle_until", 0.0)
+                    prev_txt = self._gesture_state.get("last_trigger_text", "")
+                    prev_until = self._gesture_state.get("last_trigger_until", 0.0)
                     self._gesture_state = {
                         "left_detected": res["left_detected"],
                         "right_detected": res["right_detected"],
                         "pointer_active": res["pointer_active"],
-                        "index_only_active": res["index_only_active"],
-                        "circle_progress": res.get("circle_progress", 0.0),
+                        "index_only_active": False,
+                        "scan_pulse_steps": res.get("scan_pulse_steps", 0),
+                        "scan_pulse_cycles": res.get("scan_pulse_cycles", 0),
+                        "scan_pulse_progress": res.get("scan_pulse_progress", 0.0),
                         "cursor_pt": res["cursor_pt"],
                         "right_fist_latched": res["right_fist_latched"],
-                        "last_circle_text": circle_txt if circle_txt else prev_txt,
-                        "last_circle_until": circle_until if circle_until else prev_until,
+                        "last_trigger_text": trig_txt if trig_txt else prev_txt,
+                        "last_trigger_until": trig_until if trig_until else prev_until,
                     }
 
                 if res["frame"] is not None:
@@ -654,8 +754,10 @@ class RealtimeDashboardRuntime:
             fh, fw = frame.shape[:2]
             self.latest_frame_size = (fw, fh)
 
-            # 1. Detect yellow balls
-            detections, mask = self.detector.detect(frame, timestamp_seconds=now_mono, return_mask=True)
+            # 1. Pure yellow-shade isolation (everything else black, zero YOLO overhead)
+            detections, isolated_yellow, mask = self.detector.detect_and_isolate(
+                frame, timestamp_seconds=now_mono
+            )
             by_id = {d["id"]: d for d in detections}
 
             # 2. Read current hand gesture state
@@ -716,7 +818,7 @@ class RealtimeDashboardRuntime:
                 # 4. Pure deadband tracking: NO BALL = NO MOVEMENT; confirm 5 frames; inside deadband =
                 #    NO MOVEMENT; outside 3 frames = smooth correction until inner 80%; ball gone = stop & stay.
                 move_cmd = None
-                if self.exit_track_enabled and not self._test_running:
+                if self.exit_track_enabled and not self._test_running and not self._scan_running:
                     if self.locked_id is not None:
                         freshly_seen = locked_ball is not None and not locked_ball.get("coasting", False)
                         feed_balls = [locked_ball] if freshly_seen and locked_ball is not None else []
@@ -748,37 +850,15 @@ class RealtimeDashboardRuntime:
                 tracker_snap = self.stable_tracker.snapshot()
                 cur_locked_id = self.locked_id
 
-            # 5. Annotate live Pi frame (state badge, 30% deadband, 15% edge zones, velocity arrow)
-            vis = draw_tracker_overlay(frame, tracker_snap)
+            # 5. Display ONLY the yellow shades on a pure black background (no bounding boxes/circles around the ball)
+            #    (If user toggles Yellow Mask button, optionally blend faint original frame underneath for orientation)
             if self.show_mask:
-                mask_bgr = np.zeros_like(vis)
-                mask_bgr[mask > 0] = (0, 235, 255)
-                vis = cv2.addWeighted(vis, 0.55, mask_bgr, 0.65, 0)
+                vis = cv2.addWeighted(frame, 0.25, isolated_yellow, 0.90, 0)
+            else:
+                vis = isolated_yellow
 
-            # Draw detected yellow balls
-            for d in detections:
-                cx, cy, r = int(round(d["x"])), int(round(d["y"])), max(4, int(round(d["r"])))
-                is_locked = locked_ball is not None and d["id"] == locked_ball["id"]
-                is_hovered = not is_locked and cur_locked_id is None and hovered_ball is not None and d["id"] == hovered_ball["id"]
-
-                if is_locked:
-                    color, thick, tag = (60, 255, 110), 4, f"LOCKED: {d['id']} ({cx},{cy})"
-                elif is_hovered:
-                    color, thick, tag = (0, 235, 255), 3, f"TARGET: {d['id']} (CLOSE R-FIST)"
-                else:
-                    color, thick, tag = (0, 215, 255), 2, f"{d['id']} r={r}px"
-
-                if self.aim_assist_on and cur_locked_id is None and pointer_active:
-                    snap_r = int(r + 40 * max(1.0, fw / 640.0))
-                    cv2.circle(vis, (cx, cy), snap_r, (95, 105, 130), 1, cv2.LINE_AA)
-
-                cv2.circle(vis, (cx, cy), r + 4, color, thick, cv2.LINE_AA)
-                cv2.circle(vis, (cx, cy), 4, color, -1, cv2.LINE_AA)
-                tx = max(8, min(fw - 260, cx - r))
-                ty = max(26, cy - r - 12)
-                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
-                cv2.rectangle(vis, (tx - 4, ty - th - 6), (tx + tw + 6, ty + 4), (10, 14, 20), -1)
-                cv2.putText(vis, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.58, color, 2, cv2.LINE_AA)
+            # Subtle pan-only deadband lines & bottom status badge (no ball boxes/circles/markers)
+            vis = draw_tracker_overlay(vis, tracker_snap, copy=False, show_ball_marker=False)
 
             # Draw Left-Hand Pointer crosshair on Pi feed
             if pointer_active and cursor_pt is not None:
@@ -807,12 +887,16 @@ class RealtimeDashboardRuntime:
                 cv2.line(vis, (sx, sy + 10), (sx, sy + 26), p_col, 2, cv2.LINE_AA)
 
             # Top HUD bar on video (monochrome steel-blue accent)
-            circle_active = now_mono < g.get("last_circle_until", 0.0) and g.get("last_circle_text")
-            if circle_active:
-                top_txt = f"GESTURE: {g['last_circle_text']} | Balls: {len(detections)} | Pan {self.pan_deg:+.1f} deg  Tilt {self.tilt_deg:+.1f} deg"
+            trig_active = now_mono < g.get("last_trigger_until", 0.0) and g.get("last_trigger_text")
+            if self._scan_running:
+                top_txt = f"FIELD SCAN: {self._scan_status or 'Scanning'} | Balls: {len(detections)} | Pan {self.pan_deg:+.1f} deg  Tilt {self.tilt_deg:+.1f} deg"
+            elif trig_active:
+                top_txt = f"GESTURE: {g['last_trigger_text']} | Balls: {len(detections)} | Pan {self.pan_deg:+.1f} deg  Tilt {self.tilt_deg:+.1f} deg"
             else:
-                lock_txt = f"LOCKED: {cur_locked_id}" if cur_locked_id else "UNLOCKED (Servos Idle)"
-                top_txt = f"Balls: {len(detections)} | {lock_txt} | Pan {self.pan_deg:+.1f} deg  Tilt {self.tilt_deg:+.1f} deg"
+                lock_txt = f"LOCKED: {cur_locked_id}" if cur_locked_id else "AUTO PAN-ONLY"
+                top_txt = (
+                    f"YELLOW MASK | Targets: {len(detections)} | {lock_txt} | Pan {self.pan_deg:+.1f} deg"
+                )
             cv2.rectangle(vis, (0, 0), (fw, 38), (12, 14, 18), -1)
             cv2.putText(
                 vis,
@@ -820,15 +904,15 @@ class RealtimeDashboardRuntime:
                 (14, 26),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.60,
-                (222, 168, 78) if (cur_locked_id or circle_active) else (210, 218, 228),
+                (222, 168, 78) if (cur_locked_id or trig_active or self._scan_running) else (210, 218, 228),
                 2,
                 cv2.LINE_AA,
             )
 
-            # Resize gently for low-latency browser MJPEG while keeping crisp 16:9 detail
-            if fw > 960:
-                vis = cv2.resize(vis, (960, int(round(fh * (960.0 / fw)))))
-            self.pi_slot.put(_encode_jpeg(vis, quality=78))
+            # Low-latency JPEG encoding (at 640x368 black-masked stream is only ~4-6 KB/frame!)
+            if fw > 640:
+                vis = cv2.resize(vis, (640, int(round(fh * (640.0 / fw)))), interpolation=cv2.INTER_LINEAR)
+            self.pi_slot.put(_encode_jpeg(vis, quality=60))
 
             fps_count += 1
             if now_mono - fps_t0 >= 1.0:
@@ -885,7 +969,9 @@ class RealtimeDashboardRuntime:
                 "left_detected": g["left_detected"],
                 "right_detected": g["right_detected"],
                 "index_only": g["index_only_active"],
-                "circle_progress": g.get("circle_progress", 0.0),
+                "scan_pulse_steps": g.get("scan_pulse_steps", 0),
+                "scan_pulse_cycles": g.get("scan_pulse_cycles", 0),
+                "scan_pulse_progress": g.get("scan_pulse_progress", 0.0),
                 "right_fist": g["right_fist_latched"],
             },
             "gimbal": {
@@ -905,6 +991,8 @@ class RealtimeDashboardRuntime:
                 "pan_attached": self.pan_attached,
                 "tilt_attached": self.tilt_attached,
                 "test_running": self._test_running,
+                "scan_running": self._scan_running,
+                "scan_status": self._scan_status,
             },
             "detector": {
                 "h_min": self.detector.hsv_lower[0],
@@ -921,8 +1009,10 @@ class RealtimeDashboardRuntime:
         }
 
     def shutdown(self) -> None:
+        self.stop_field_scan(reason="Shutdown")
         self.stop_gesture()
         self.stop_stream()
+        self.detector.close()
         self.servo_sender.close()
 
 
@@ -1001,7 +1091,11 @@ def _mjpeg_stream(slot: FrameSlot):
     return StreamingResponse(
         gen(),
         media_type="multipart/x-mixed-replace; boundary=FRAME",
-        headers={"Cache-Control": "no-cache, no-store"},
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -1105,6 +1199,8 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
 
     @app.post("/api/gimbal/center")
     async def api_gimbal_center() -> dict[str, Any]:
+        if rt._scan_running:
+            rt.stop_field_scan(reason="Cancelled by HOME center")
         rt._log_event("gimbal", "Centering gimbal to (0°, 0°)")
         return await asyncio.to_thread(rt.send_gimbal_cmd, {"type": "center"})
 
@@ -1116,12 +1212,22 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
 
     @app.post("/api/gimbal/detach")
     async def api_gimbal_detach() -> dict[str, Any]:
+        if rt._scan_running:
+            rt.stop_field_scan(reason="Cancelled by Relax/Detach")
         rt._log_event("gimbal", "Detached/relaxed servos (PWM off)")
         return await asyncio.to_thread(rt.send_gimbal_cmd, {"type": "detach"})
 
     @app.post("/api/gimbal/test")
     async def api_gimbal_test(req: TestSweepReq) -> dict[str, Any]:
         return rt.run_calibration_sweep(req.axis)
+
+    @app.post("/api/gimbal/scan/start")
+    async def api_gimbal_scan_start() -> dict[str, Any]:
+        return rt.start_field_scan(source="button")
+
+    @app.post("/api/gimbal/scan/stop")
+    async def api_gimbal_scan_stop() -> dict[str, Any]:
+        return rt.stop_field_scan(reason="Stopped field scan from dashboard")
 
     @app.post("/api/gimbal/calibrate")
     async def api_gimbal_calibrate(req: GimbalCalibrateReq) -> dict[str, Any]:
@@ -1168,14 +1274,14 @@ def create_app(pi_host: str = "pihost.local", webcam_index: int = -1) -> FastAPI
     @app.post("/api/detector/tune")
     async def api_detector_tune(req: DetectorTuneReq) -> dict[str, Any]:
         if req.reset_defaults:
-            rt.detector.hsv_lower = (16, 78, 75)
-            rt.detector.hsv_upper = (38, 255, 255)
-            rt.detector.min_circularity = 0.55
-            rt.detector.min_solidity = 0.72
-            rt.detector.min_area_px = 180.0
-            rt.detector.confirm_frames = 3
+            rt.detector.hsv_lower = (21, 115, 100)
+            rt.detector.hsv_upper = (44, 255, 255)
+            rt.detector.min_circularity = 0.60
+            rt.detector.min_solidity = 0.80
+            rt.detector.min_area_px = 220.0
+            rt.detector.confirm_frames = 1
             rt.detector.reset_tracks()
-            rt._log_event("detector", "Reset yellow ball detector to reference defaults")
+            rt._log_event("detector", "Reset neon-yellow spherical mask isolator to defaults")
         else:
             h_min = req.h_min if req.h_min is not None else rt.detector.hsv_lower[0]
             s_min = req.s_min if req.s_min is not None else rt.detector.hsv_lower[1]

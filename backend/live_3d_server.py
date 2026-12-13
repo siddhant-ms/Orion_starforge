@@ -407,10 +407,10 @@ class GimbalController:
                 return self.snapshot_unlocked()
 
             yaw_err = float(target["yaw_err"])
-            pitch_err = float(target["pitch_err"])
+            pitch_err = float(target["pitch_err"]) if cfg.enable_tilt_tracking else 0.0
 
             # Deadband avoids jitter once centered
-            if abs(yaw_err) < cfg.deadband_deg and abs(pitch_err) < cfg.deadband_deg:
+            if abs(yaw_err) < cfg.deadband_deg and (not cfg.enable_tilt_tracking or abs(pitch_err) < cfg.deadband_deg):
                 self._prev_yaw_err = yaw_err
                 self._prev_pitch_err = pitch_err
                 self._prev_err_ts = now
@@ -419,14 +419,18 @@ class GimbalController:
             dt = (now - self._prev_err_ts) if self._prev_err_ts > 0 else 0.04
             dt = max(0.01, min(0.25, dt))
             d_yaw = (yaw_err - self._prev_yaw_err) / dt if self._prev_err_ts > 0 else 0.0
-            d_pitch = (pitch_err - self._prev_pitch_err) / dt if self._prev_err_ts > 0 else 0.0
+            d_pitch = (
+                (pitch_err - self._prev_pitch_err) / dt
+                if (cfg.enable_tilt_tracking and self._prev_err_ts > 0)
+                else 0.0
+            )
 
             self._prev_yaw_err = yaw_err
             self._prev_pitch_err = pitch_err
             self._prev_err_ts = now
 
             step_pan = cfg.kp_pan * yaw_err + cfg.kd_pan * d_yaw
-            step_tilt = cfg.kp_tilt * pitch_err + cfg.kd_tilt * d_pitch
+            step_tilt = (cfg.kp_tilt * pitch_err + cfg.kd_tilt * d_pitch) if cfg.enable_tilt_tracking else 0.0
 
             if cfg.invert_pan:
                 step_pan = -step_pan
@@ -434,11 +438,11 @@ class GimbalController:
                 step_tilt = -step_tilt
 
             step_pan = max(-cfg.max_step_deg, min(cfg.max_step_deg, step_pan))
-            step_tilt = max(-cfg.max_step_deg, min(cfg.max_step_deg, step_tilt))
+            step_tilt = max(-cfg.max_step_deg, min(cfg.max_step_deg, step_tilt)) if cfg.enable_tilt_tracking else 0.0
 
             if abs(yaw_err) < cfg.deadband_deg:
                 step_pan = 0.0
-            if abs(pitch_err) < cfg.deadband_deg:
+            if not cfg.enable_tilt_tracking or abs(pitch_err) < cfg.deadband_deg:
                 step_tilt = 0.0
 
             new_pan = self._clamp(self.target_pan_deg + step_pan, cfg.pan_limits_deg)

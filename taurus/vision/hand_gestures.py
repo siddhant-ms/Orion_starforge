@@ -1,16 +1,10 @@
-"""Real-time dual-hand MediaPipe gesture recognition for Taurus ball targeting & triggers.
+"""Real-time dual-hand MediaPipe gesture recognition for Taurus ball targeting & field scanning.
 
 Hand roles:
-  - Left hand index finger         -> smooth magnetic pointer across the live Pi feed
-  - Right hand closed fist         -> latches onto the hovered yellow ball (open right hand unlocks)
-  - Right hand index finger ONLY   -> sustained circular motion (any direction) emits ONE unified
-                                      CIRCLE_TRIGGER after continuous circling
-
-Key reliability details:
-  - Keeps webcam frames in native 4:3 (640x480) instead of squashing to 16:9 (which distorted
-    MediaPipe landmarks and finger-distance ratios).
-  - Requires sustained circling (~0.85s and ~1.35 full revolutions) with brief pose-flicker
-    grace frames so quick accidental flicks never fire while deliberate circling triggers reliably.
+  - Left hand index finger                      -> smooth magnetic pointer across the live Pi feed
+  - Right hand closed fist                      -> latches onto the hovered yellow ball (open right hand unlocks)
+  - Right hand OPEN-CLOSE-OPEN-CLOSE-OPEN-CLOSE -> emits SCAN_FIELD_TRIGGER to slowly scan the field
+                                                   with 15-degree pan steps + tilt look-around
 """
 
 from __future__ import annotations
@@ -46,16 +40,13 @@ FIST_RELEASE_FRAMES = 8
 # Sticky lock recovery distance (at 640px width; auto-scaled)
 STICKY_MATCH_DIST_PX = 115.0
 
-# Sustained single circular gesture (right hand, index finger only, direction-agnostic)
-CIRCLE_TRIGGER_NAME = "CIRCLE_TRIGGER"
-CIRCLE_MIN_POINTS = 18
-CIRCLE_MIN_SPAN = 0.08
-CIRCLE_MIN_ANGLE = 8.5          # ~1.35 full loops (~485 deg) before triggering
-CIRCLE_MIN_DURATION_SEC = 0.85  # must keep circling continuously for at least ~0.85s
-CIRCLE_MIN_CONSISTENCY = 0.65   # net orbital sweep / total angular path (rejects linear shakes)
-CIRCLE_MAX_AGE_SEC = 2.6
-CIRCLE_COOLDOWN_SEC = 1.5
-CIRCLE_POSE_GRACE_FRAMES = 3
+# Right-hand OPEN -> CLOSE -> OPEN -> CLOSE -> OPEN -> CLOSE field-scan gesture
+SCAN_TRIGGER_NAME = "SCAN_FIELD_TRIGGER"
+SCAN_PULSE_SEQUENCE: tuple[str, ...] = ("OPEN", "CLOSE", "OPEN", "CLOSE", "OPEN", "CLOSE")
+SCAN_PULSE_DEBOUNCE_FRAMES = 2
+SCAN_PULSE_WINDOW_SEC = 5.0
+SCAN_HAND_LOSS_RESET_SEC = 0.75
+SCAN_TRIGGER_COOLDOWN_SEC = 3.0
 
 HAND_CONNECTIONS = [
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -117,6 +108,13 @@ def is_closed_fist(landmarks: list[Any]) -> bool:
     return folded_count >= 3
 
 
+def is_open_hand(landmarks: list[Any]) -> bool:
+    if is_closed_fist(landmarks):
+        return False
+    _, flags = get_finger_states(landmarks)
+    return (flags["idx"] + flags["mid"] + flags["ring"] + flags["pinky"]) >= 3
+
+
 def is_index_only_pose(landmarks: list[Any]) -> bool:
     _, flags = get_finger_states(landmarks)
     return (
@@ -127,69 +125,99 @@ def is_index_only_pose(landmarks: list[Any]) -> bool:
     )
 
 
-def analyze_circle_gesture(
-    timed_points: deque | list[tuple[float, float, float]],
-) -> tuple[bool, float, float]:
-    """Evaluate sustained circular motion (any direction).
-
-    Returns (triggered, abs_sweep_rad, progress_0_to_1).
-    """
-    pts = list(timed_points)
-    if len(pts) < 6:
-        return False, 0.0, 0.0
-
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    span_x = max(xs) - min(xs)
-    span_y = max(ys) - min(ys)
-    if span_x < CIRCLE_MIN_SPAN or span_y < CIRCLE_MIN_SPAN:
-        return False, 0.0, 0.0
-
-    cx = sum(xs) / len(xs)
-    cy = sum(ys) / len(ys)
-
-    angles = [math.atan2(y - cy, x - cx) for x, y, _ in pts]
-    signed_sweep = 0.0
-    total_abs = 0.0
-    for i in range(1, len(angles)):
-        delta = angles[i] - angles[i - 1]
-        while delta > math.pi:
-            delta -= 2.0 * math.pi
-        while delta < -math.pi:
-            delta += 2.0 * math.pi
-        signed_sweep += delta
-        total_abs += abs(delta)
-
-    abs_sweep = abs(signed_sweep)
-    consistency = (abs_sweep / total_abs) if total_abs > 1e-6 else 0.0
-    if consistency < CIRCLE_MIN_CONSISTENCY:
-        return False, abs_sweep, 0.0
-
-    duration = max(0.0, pts[-1][2] - pts[0][2])
-    angle_prog = min(1.0, abs_sweep / CIRCLE_MIN_ANGLE)
-    dur_prog = min(1.0, duration / CIRCLE_MIN_DURATION_SEC)
-    progress = min(angle_prog, dur_prog)
-
-    triggered = (
-        len(pts) >= CIRCLE_MIN_POINTS
-        and duration >= CIRCLE_MIN_DURATION_SEC
-        and abs_sweep >= CIRCLE_MIN_ANGLE
-    )
-    return triggered, abs_sweep, progress
+def classify_open_close_state(landmarks: list[Any]) -> str | None:
+    """Return 'CLOSE' for closed fist, 'OPEN' for open palm, or None while pointing/mid-transition."""
+    if is_open_hand(landmarks):
+        return "OPEN"
+    if is_closed_fist(landmarks) and not is_index_only_pose(landmarks):
+        return "CLOSE"
+    return None
 
 
-def detect_circle_gesture(
-    timed_points: deque | list[tuple[float, float, float]],
-) -> tuple[str | None, float]:
-    """Return ('CIRCLE_TRIGGER', abs_sweep_rad) once sustained circular motion completes."""
-    triggered, abs_sweep, _ = analyze_circle_gesture(timed_points)
-    if triggered:
-        return CIRCLE_TRIGGER_NAME, abs_sweep
-    return None, abs_sweep
+class OpenClosePulseDetector:
+    """Debounced detector for OPEN -> CLOSE -> OPEN -> CLOSE -> OPEN -> CLOSE hand gesture."""
 
+    def __init__(
+        self,
+        sequence: tuple[str, ...] = SCAN_PULSE_SEQUENCE,
+        debounce_frames: int = SCAN_PULSE_DEBOUNCE_FRAMES,
+        window_sec: float = SCAN_PULSE_WINDOW_SEC,
+        hand_loss_reset_sec: float = SCAN_HAND_LOSS_RESET_SEC,
+        cooldown_sec: float = SCAN_TRIGGER_COOLDOWN_SEC,
+    ) -> None:
+        self.sequence = sequence
+        self.debounce_frames = max(1, int(debounce_frames))
+        self.window_sec = float(window_sec)
+        self.hand_loss_reset_sec = float(hand_loss_reset_sec)
+        self.cooldown_sec = float(cooldown_sec)
+        self.reset()
 
-# Backwards-compatible alias
-detect_circle_direction = detect_circle_gesture
+    def reset(self) -> None:
+        self._stable_state: str | None = None
+        self._candidate_state: str | None = None
+        self._candidate_streak = 0
+        self._transitions: deque[tuple[str, float]] = deque(maxlen=16)
+        self._last_hand_seen: float | None = None
+        self._last_trigger_ts = -1e9
+
+    def _matched_prefix_len(self) -> int:
+        states = [s for s, _ in self._transitions]
+        seq_len = len(self.sequence)
+        max_k = min(len(states), seq_len)
+        for k in range(max_k, 0, -1):
+            if tuple(states[-k:]) == self.sequence[:k]:
+                return k
+        return 0
+
+    def update(self, raw_state: str | None, now_mono: float, *, hand_present: bool = True) -> dict[str, Any]:
+        """Feed per-frame 'OPEN' / 'CLOSE' / None state and return trigger + progress info."""
+        if not hand_present:
+            if self._last_hand_seen is not None and (now_mono - self._last_hand_seen) > self.hand_loss_reset_sec:
+                self._transitions.clear()
+                self._stable_state = None
+                self._candidate_state = None
+                self._candidate_streak = 0
+            steps = self._matched_prefix_len()
+            return {
+                "triggered": False,
+                "steps": steps,
+                "cycles": steps // 2,
+                "progress": round(steps / len(self.sequence), 2),
+                "stable_state": self._stable_state,
+            }
+
+        self._last_hand_seen = now_mono
+
+        # Drop stale transitions outside the rolling gesture window
+        while self._transitions and (now_mono - self._transitions[0][1]) > self.window_sec:
+            self._transitions.popleft()
+
+        if raw_state in ("OPEN", "CLOSE"):
+            if raw_state == self._candidate_state:
+                self._candidate_streak += 1
+            else:
+                self._candidate_state = raw_state
+                self._candidate_streak = 1
+
+            if self._candidate_streak >= self.debounce_frames and raw_state != self._stable_state:
+                self._stable_state = raw_state
+                self._transitions.append((raw_state, now_mono))
+
+        steps = self._matched_prefix_len()
+        triggered = False
+        if steps >= len(self.sequence) and (now_mono - self._last_trigger_ts) >= self.cooldown_sec:
+            triggered = True
+            self._last_trigger_ts = now_mono
+            self._transitions.clear()
+            steps = len(self.sequence)
+
+        return {
+            "triggered": triggered,
+            "steps": steps,
+            "cycles": steps // 2,
+            "progress": round(steps / len(self.sequence), 2),
+            "stable_state": self._stable_state,
+        }
 
 
 def _true_anatomical_hand(handedness_entry: Any, is_mirrored: bool = True) -> str | None:
@@ -325,7 +353,7 @@ def draw_hand_skeleton(frame: np.ndarray, landmarks: list[Any], color: tuple[int
 
 
 class HandGestureEngine:
-    """Stateful MediaPipe HandLandmarker wrapper producing pointer, fist-lock, and sustained circle trigger."""
+    """Stateful MediaPipe HandLandmarker wrapper producing pointer, fist-lock, and open-close x3 scan trigger."""
 
     def __init__(self, model_path: str | Path) -> None:
         self.model_path = Path(model_path)
@@ -343,6 +371,7 @@ class HandGestureEngine:
         )
         self._landmarker = vision.HandLandmarker.create_from_options(options)
         self._last_ts_ms = 0
+        self.pulse_detector = OpenClosePulseDetector()
         self.reset_state()
 
     def reset_state(self) -> None:
@@ -351,11 +380,9 @@ class HandGestureEngine:
         self.right_fist_latched = False
         self.cursor_pt: list[float] | None = None
         self.prev_left_wrist: tuple[float, float] | None = None
-        self.circle_history: deque[tuple[float, float, float]] = deque(maxlen=90)
-        self.circle_pose_miss_streak = 0
-        self.last_circle_time = 0.0
-        self.turn_banner_text = ""
-        self.turn_banner_until = 0.0
+        self.pulse_detector.reset()
+        self.trigger_banner_text = ""
+        self.trigger_banner_until = 0.0
 
     def close(self) -> None:
         try:
@@ -389,10 +416,8 @@ class HandGestureEngine:
             res.hand_landmarks, res.handedness, self.prev_left_wrist, CAM_W, CAM_H
         )
 
-        # Right-hand pose classification: index-only (sustained circle) vs closed fist (ball lock)
-        right_index_only_active = bool(right_lms is not None and is_index_only_pose(right_lms))
-
-        if right_lms is not None and not right_index_only_active and is_closed_fist(right_lms):
+        # Right-hand fist latch hysteresis (for locking hovered ball)
+        if right_lms is not None and is_closed_fist(right_lms):
             self.fist_closed_streak += 1
             self.fist_open_streak = 0
             if self.fist_closed_streak >= FIST_LOCK_FRAMES:
@@ -404,7 +429,16 @@ class HandGestureEngine:
             if self.fist_open_streak >= FIST_RELEASE_FRAMES:
                 self.right_fist_latched = False
 
-        # Left hand: magnetic pointer only
+        # Right-hand OPEN -> CLOSE -> OPEN -> CLOSE -> OPEN -> CLOSE scan trigger
+        raw_oc = classify_open_close_state(right_lms) if right_lms is not None else None
+        pulse = self.pulse_detector.update(raw_oc, now_mono, hand_present=(right_lms is not None))
+        scan_trigger: str | None = None
+        if pulse["triggered"]:
+            scan_trigger = SCAN_TRIGGER_NAME
+            self.trigger_banner_text = "SCAN FIELD TRIGGERED (OPEN-CLOSE x3)"
+            self.trigger_banner_until = now_mono + 2.2
+
+        # Left hand: magnetic pointer
         pointer_active = False
         if left_lms is not None:
             pointer_active = True
@@ -423,30 +457,6 @@ class HandGestureEngine:
         else:
             self.cursor_pt = None
             self.prev_left_wrist = None
-
-        # Right hand index-only sustained circular gesture (direction-agnostic)
-        while self.circle_history and (now_mono - self.circle_history[0][2]) > CIRCLE_MAX_AGE_SEC:
-            self.circle_history.popleft()
-
-        if right_index_only_active and right_lms is not None:
-            self.circle_pose_miss_streak = 0
-            self.circle_history.append((right_lms[8].x, right_lms[8].y, now_mono))
-        else:
-            self.circle_pose_miss_streak += 1
-            if self.circle_pose_miss_streak > CIRCLE_POSE_GRACE_FRAMES:
-                self.circle_history.clear()
-
-        circle_gesture: tuple[str, float] | None = None
-        circle_progress = 0.0
-        if right_index_only_active:
-            triggered, sweep_rad, circle_progress = analyze_circle_gesture(self.circle_history)
-            if triggered and (now_mono - self.last_circle_time) >= CIRCLE_COOLDOWN_SEC:
-                self.last_circle_time = now_mono
-                self.circle_history.clear()
-                circle_progress = 1.0
-                self.turn_banner_text = f"CIRCLE TRIGGER ({sweep_rad:.1f} rad)"
-                self.turn_banner_until = now_mono + 1.8
-                circle_gesture = (CIRCLE_TRIGGER_NAME, round(sweep_rad, 2))
 
         if render_preview:
             accent_bgr = (222, 168, 78)   # matches #4ea8de single-color theme
@@ -475,62 +485,41 @@ class HandGestureEngine:
                     cv2.LINE_AA,
                 )
 
-            # Draw live right-index circular motion trail
-            if len(self.circle_history) >= 2:
-                trail_pts = [(int(px * CAM_W), int(py * CAM_H)) for px, py, _ in self.circle_history]
-                for i in range(1, len(trail_pts)):
-                    thick = 2 if i < len(trail_pts) - 6 else 3
-                    cv2.line(cam_frame, trail_pts[i - 1], trail_pts[i], bright_bgr, thick, cv2.LINE_AA)
-
-            # Draw right hand skeleton, circle charge ring, and fist-lock badge
+            # Draw right hand skeleton, fist/open badge, and 3-cycle open-close pulse meter
             if right_lms is not None:
-                r_col = accent_bgr if (self.right_fist_latched or right_index_only_active) else muted_bgr
+                r_col = accent_bgr if (self.right_fist_latched or pulse["steps"] >= 2) else muted_bgr
                 draw_hand_skeleton(cam_frame, right_lms, r_col)
-                if right_index_only_active:
-                    rtip_x, rtip_y = int(right_lms[8].x * CAM_W), int(right_lms[8].y * CAM_H)
-                    cv2.circle(cam_frame, (rtip_x, rtip_y), 9, accent_bgr, -1, cv2.LINE_AA)
-                    if circle_progress > 0.02:
-                        cv2.ellipse(
-                            cam_frame,
-                            (rtip_x, rtip_y),
-                            (18, 18),
-                            -90,
-                            0,
-                            int(round(360 * circle_progress)),
-                            bright_bgr,
-                            3,
-                            cv2.LINE_AA,
-                        )
-                    pct = int(round(circle_progress * 100))
-                    r_tag = f"RIGHT-CIRCLE {pct}%" if pct > 0 else "RIGHT-CIRCLE (KEEP CIRCLING)"
-                    cv2.putText(
-                        cam_frame,
-                        r_tag,
-                        (max(10, min(CAM_W - 255, rtip_x + 16)), max(56, rtip_y + 5)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.50,
-                        bright_bgr,
-                        2,
-                        cv2.LINE_AA,
-                    )
+                rw_x, rw_y = int(right_lms[0].x * CAM_W), int(right_lms[0].y * CAM_H)
+                state_lbl = "FIST" if self.right_fist_latched else (pulse["stable_state"] or "OPEN")
+                if pulse["steps"] >= 2:
+                    r_tag = f"RIGHT ({state_lbl}) SCAN {pulse['cycles']}/3"
                 else:
-                    rw_x, rw_y = int(right_lms[0].x * CAM_W), int(right_lms[0].y * CAM_H)
-                    r_tag = "RIGHT-LOCK (FIST)" if self.right_fist_latched else "RIGHT-LOCK (OPEN)"
-                    cv2.circle(cam_frame, (rw_x, rw_y), 10, r_col, -1, cv2.LINE_AA)
-                    cv2.putText(
-                        cam_frame,
-                        r_tag,
-                        (max(10, min(CAM_W - 190, rw_x - 65)), max(56, rw_y - 16)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.54,
-                        bright_bgr if self.right_fist_latched else muted_bgr,
-                        2,
-                        cv2.LINE_AA,
-                    )
+                    r_tag = f"RIGHT ({state_lbl})"
+                cv2.circle(cam_frame, (rw_x, rw_y), 10, r_col, -1, cv2.LINE_AA)
+                tx = max(10, min(CAM_W - 230, rw_x - 75))
+                ty = max(56, rw_y - 20)
+                cv2.putText(
+                    cam_frame,
+                    r_tag,
+                    (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.52,
+                    bright_bgr if (self.right_fist_latched or pulse["steps"] >= 2) else muted_bgr,
+                    2,
+                    cv2.LINE_AA,
+                )
+                # 6-step OPEN/CLOSE progress pips (O-C O-C O-C)
+                if pulse["steps"] > 0:
+                    pip_y = min(CAM_H - 12, ty + 14)
+                    for i in range(len(SCAN_PULSE_SEQUENCE)):
+                        px = tx + i * 18
+                        filled = i < pulse["steps"]
+                        col = bright_bgr if filled else (70, 80, 96)
+                        cv2.circle(cam_frame, (px + 5, pip_y), 5, col, -1 if filled else 1, cv2.LINE_AA)
 
             # Top gesture status / trigger banner
-            if now_mono < self.turn_banner_until and self.turn_banner_text:
-                status_msg = f"GESTURE TRIGGER: {self.turn_banner_text}"
+            if now_mono < self.trigger_banner_until and self.trigger_banner_text:
+                status_msg = f"TRIGGER: {self.trigger_banner_text}"
                 banner_bg = (52, 36, 18)
                 txt_col = bright_bgr
             elif locked_id is not None:
@@ -538,7 +527,7 @@ class HandGestureEngine:
                 banner_bg = (30, 26, 18)
                 txt_col = accent_bgr
             else:
-                status_msg = "L-INDEX: POINTER | R-FIST: LOCK | R-INDEX CIRCLE: TRIGGER"
+                status_msg = "L-PTR: AIM | R-FIST: LOCK | R-HAND OPEN-CLOSE x3: SCAN FIELD"
                 banner_bg = (14, 17, 22)
                 txt_col = muted_bgr
             cv2.rectangle(cam_frame, (0, 0), (CAM_W, 34), banner_bg, -1)
@@ -547,7 +536,7 @@ class HandGestureEngine:
                 status_msg,
                 (10, 23),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.46,
+                0.45,
                 txt_col,
                 2,
                 cv2.LINE_AA,
@@ -558,9 +547,11 @@ class HandGestureEngine:
             "left_detected": left_lms is not None,
             "right_detected": right_lms is not None,
             "pointer_active": pointer_active,
-            "index_only_active": right_index_only_active,
-            "circle_progress": round(circle_progress, 2),
+            "index_only_active": False,
+            "scan_pulse_steps": pulse["steps"],
+            "scan_pulse_cycles": pulse["cycles"],
+            "scan_pulse_progress": pulse["progress"],
             "cursor_pt": list(self.cursor_pt) if self.cursor_pt is not None else None,
             "right_fist_latched": self.right_fist_latched,
-            "circle_gesture": circle_gesture,
+            "scan_trigger": scan_trigger,
         }

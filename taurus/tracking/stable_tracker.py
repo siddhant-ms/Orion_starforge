@@ -62,18 +62,18 @@ class StableTrackerConfig:
     fov_h_deg: float = 102.0
     fov_v_deg: float = 67.0
 
-    # Detection & blob validation
-    hsv_lower: tuple[int, int, int] = (16, 78, 75)
-    hsv_upper: tuple[int, int, int] = (38, 255, 255)
-    min_area_px: float = 180.0
-    min_radius_px: float = 8.0
+    # Detection & blob validation (exact Pi Cam 3 Wide zip defaults)
+    hsv_lower: tuple[int, int, int] = (16, 75, 75)
+    hsv_upper: tuple[int, int, int] = (40, 255, 255)
+    min_area_px: float = 120.0
+    min_radius_px: float = 6.0
     max_radius_px: float = 340.0
-    min_circularity: float = 0.55
-    min_solidity: float = 0.72
-    min_extent: float = 0.50
-    max_extent: float = 0.90
-    min_fill_ratio: float = 0.50
-    min_aspect_ratio: float = 0.55
+    min_circularity: float = 0.65
+    min_solidity: float = 0.85
+    min_extent: float = 0.65
+    max_extent: float = 0.89
+    min_fill_ratio: float = 0.66
+    min_aspect_ratio: float = 0.70
     max_jump_px: float = 200.0
 
     # Pure deadband tracking rules
@@ -85,6 +85,7 @@ class StableTrackerConfig:
     outside_confirm_frames: int = 3
 
     # Servo limits (world coords: +pan=right, +tilt=up), invert flags, speed & idle PWM stop
+    enable_tilt_tracking: bool = False  # Pan-only by default: never auto-tilt toward ball
     pan_limits_deg: tuple[float, float] = (-90.0, 90.0)
     tilt_limits_deg: tuple[float, float] = (-90.0, 90.0)
     invert_pan: bool = False
@@ -196,7 +197,12 @@ def load_stable_tracker_config(path: str | Path | None = None) -> StableTrackerC
     ):
         if k in sv:
             setattr(cfg, k, float(sv[k]))
-    for k in ("detach_pan_when_idle", "detach_tilt_when_idle", "one_servo_at_a_time"):
+    for k in (
+        "enable_tilt_tracking",
+        "detach_pan_when_idle",
+        "detach_tilt_when_idle",
+        "one_servo_at_a_time",
+    ):
         if k in sv:
             setattr(cfg, k, bool(sv[k]))
 
@@ -232,6 +238,7 @@ class TrackerSnapshot:
     deadband_inner_fraction: float
     last_reason: str
     last_command: MoveCommand | None
+    enable_tilt_tracking: bool = False
 
 
 def _coerce_candidates(
@@ -491,20 +498,28 @@ class StableBallTracker:
         else:
             self._pan_outside_frames = 0
 
-        # Judge TILT separately
-        if abs(dy) > db_hh:
-            self._tilt_outside_frames += 1
-            if self._tilt_outside_frames >= cfg.outside_confirm_frames:
-                self._tilt_moving = True
-        elif abs(dy) <= in_hh:
-            self._tilt_outside_frames = 0
-            self._tilt_moving = False
+        # Judge TILT separately ONLY if dynamic tilt tracking is explicitly enabled
+        if cfg.enable_tilt_tracking:
+            if abs(dy) > db_hh:
+                self._tilt_outside_frames += 1
+                if self._tilt_outside_frames >= cfg.outside_confirm_frames:
+                    self._tilt_moving = True
+            elif abs(dy) <= in_hh:
+                self._tilt_outside_frames = 0
+                self._tilt_moving = False
+            else:
+                self._tilt_outside_frames = 0
         else:
             self._tilt_outside_frames = 0
+            self._tilt_moving = False
 
         if not self._pan_moving and not self._tilt_moving:
             self.state = TrackerState.CENTERED
-            self.last_reason = "CENTERED: ball inside 30%x50% deadband — still"
+            self.last_reason = (
+                "CENTERED: ball inside 30%x50% deadband — still"
+                if cfg.enable_tilt_tracking
+                else "CENTERED: ball inside 30% pan deadband (pan-only, tilt off) — still"
+            )
             return None
 
         self.state = TrackerState.TRACKING
@@ -522,7 +537,7 @@ class StableBallTracker:
         )
         step_tilt = (
             max(-cfg.max_step_deg, min(cfg.max_step_deg, err_tilt_deg * cfg.kp_tilt))
-            if self._tilt_moving
+            if (cfg.enable_tilt_tracking and self._tilt_moving)
             else 0.0
         )
 
@@ -577,6 +592,7 @@ class StableBallTracker:
             deadband_inner_fraction=cfg.deadband_inner_fraction,
             last_reason=self.last_reason,
             last_command=self.last_command,
+            enable_tilt_tracking=cfg.enable_tilt_tracking,
         )
 
 
@@ -587,9 +603,15 @@ _STATE_COLORS: dict[TrackerState, tuple[int, int, int]] = {
 }
 
 
-def draw_tracker_overlay(frame: np.ndarray, snap: TrackerSnapshot) -> np.ndarray:
-    """Draw state (IDLE / CENTERED / TRACKING), 30%x50% deadband + inner 80% box, and ball marker."""
-    vis = frame.copy()
+def draw_tracker_overlay(
+    frame: np.ndarray,
+    snap: TrackerSnapshot,
+    *,
+    copy: bool = True,
+    show_ball_marker: bool = True,
+) -> np.ndarray:
+    """Draw state (IDLE / CENTERED / TRACKING), deadband guides, and optional ball marker."""
+    vis = frame.copy() if copy else frame
     h, w = vis.shape[:2]
     cx, cy = w // 2, h // 2
 
@@ -598,13 +620,24 @@ def draw_tracker_overlay(frame: np.ndarray, snap: TrackerSnapshot) -> np.ndarray
     in_hw = int(round(snap.deadband_inner_fraction * db_hw))
     in_hh = int(round(snap.deadband_inner_fraction * db_hh))
 
-    cv2.rectangle(vis, (cx - db_hw, cy - db_hh), (cx + db_hw, cy + db_hh), (75, 190, 120), 1, cv2.LINE_AA)
-    cv2.rectangle(vis, (cx - in_hw, cy - in_hh), (cx + in_hw, cy + in_hh), (55, 130, 85), 1, cv2.LINE_AA)
+    if snap.enable_tilt_tracking:
+        cv2.rectangle(vis, (cx - db_hw, cy - db_hh), (cx + db_hw, cy + db_hh), (75, 190, 120), 1, cv2.LINE_AA)
+        cv2.rectangle(vis, (cx - in_hw, cy - in_hh), (cx + in_hw, cy + in_hh), (55, 130, 85), 1, cv2.LINE_AA)
+        db_label = f"DEADBAND {int(round(snap.deadband_w_fraction * 100))}%x{int(round(snap.deadband_h_fraction * 100))}% (inner 80%)"
+        label_y = cy - db_hh - 6
+    else:
+        # Pan-only mode: vertical deadband guides across full height (no auto-tilt)
+        cv2.line(vis, (cx - db_hw, 0), (cx - db_hw, h), (75, 190, 120), 1, cv2.LINE_AA)
+        cv2.line(vis, (cx + db_hw, 0), (cx + db_hw, h), (75, 190, 120), 1, cv2.LINE_AA)
+        cv2.line(vis, (cx - in_hw, 0), (cx - in_hw, h), (55, 130, 85), 1, cv2.LINE_AA)
+        cv2.line(vis, (cx + in_hw, 0), (cx + in_hw, h), (55, 130, 85), 1, cv2.LINE_AA)
+        db_label = f"PAN-ONLY DEADBAND {int(round(snap.deadband_w_fraction * 100))}% (TILT LOCKED)"
+        label_y = 22
     cv2.drawMarker(vis, (cx, cy), (75, 190, 120), cv2.MARKER_CROSS, 12, 1, cv2.LINE_AA)
     cv2.putText(
         vis,
-        f"DEADBAND {int(round(snap.deadband_w_fraction * 100))}%x{int(round(snap.deadband_h_fraction * 100))}% (inner 80%)",
-        (cx - db_hw + 6, cy - db_hh - 6),
+        db_label,
+        (cx - db_hw + 6, max(18, label_y)),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.45,
         (95, 210, 140),
@@ -612,7 +645,7 @@ def draw_tracker_overlay(frame: np.ndarray, snap: TrackerSnapshot) -> np.ndarray
         cv2.LINE_AA,
     )
 
-    if snap.smoothed_pos is not None:
+    if show_ball_marker and snap.smoothed_pos is not None:
         bx, by = int(round(snap.smoothed_pos[0])), int(round(snap.smoothed_pos[1]))
         cv2.circle(vis, (bx, by), 7, (0, 235, 255), 2, cv2.LINE_AA)
 

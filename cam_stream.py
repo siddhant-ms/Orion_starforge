@@ -31,9 +31,9 @@ from picamera2 import Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 
-# ── Proven camera defaults (1280x720 @ 30 FPS) ───────────────────────────────
+# ── Proven camera defaults (exact 6d15f3c: 1280x720 @ 24 FPS, 9 Mbps) ────────
 WIDTH, HEIGHT = 1280, 720
-FPS = 30
+FPS = 24
 BITRATE = 9_000_000          # try 12_000_000 to 30_000_000
 PORT = 7123
 SERVO_PORT = 7124
@@ -731,6 +731,7 @@ class StreamHandler(server.BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(frame)
                     self.wfile.write(b"\r\n")
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
         else:

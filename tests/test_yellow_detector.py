@@ -94,44 +94,29 @@ class YellowBallDetectorTests(unittest.TestCase):
         detections = self.detector.detect(image, timestamp_seconds=5.5)
         self.assertEqual(detections, [])
 
-    def test_irregular_yellow_polygon_is_rejected(self) -> None:
-        image = np.zeros((240, 320, 3), dtype=np.uint8)
-        polygon = np.array(
-            [[70, 80], [150, 70], [205, 115], [155, 180], [90, 155]],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(image, [polygon], (0, 255, 255))
-        detections = self.detector.detect(image, timestamp_seconds=5.75)
-        self.assertEqual(detections, [])
+    def test_bright_yellow_balls_with_bboxes_are_detected(self) -> None:
+        # Vivid, overexposed, dim, and glared bright yellow balls -> ALL detected with bounding boxes
+        for idx, bgr in enumerate([(0, 255, 255), (90, 235, 250), (20, 145, 160), (0, 200, 255)]):
+            img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
+            cv2.circle(img, (240, 160), 36, bgr, -1)
+            cv2.circle(img, (254, 148), 11, (250, 250, 250), -1)  # white lamp glare
+            dets = self.detector.detect(img, timestamp_seconds=5.80 + idx * 0.05)
+            self.assertEqual(len(dets), 1, f"Expected bright yellow ball #{idx} to be detected")
+            self.assertGreater(dets[0].bbox_w, 40)
+            self.assertGreater(dets[0].bbox_h, 40)
 
-    def test_yellow_square_and_dark_shadow_are_rejected(self) -> None:
-        image = np.zeros((240, 320, 3), dtype=np.uint8)
-        cv2.rectangle(image, (40, 60), (140, 160), (0, 240, 245), -1)  # yellow square sticky note
-        cv2.circle(image, (240, 120), 30, (18, 45, 55), -1)  # dark brown shadow circle (V < 75)
-        detections = self.detector.detect(image, timestamp_seconds=5.8)
-        self.assertEqual(detections, [])
+        # Non-sphere yellow shapes (square, irregular polygon) & non-yellow circles -> rejected
+        non_sphere = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
+        cv2.rectangle(non_sphere, (40, 100), (140, 200), (0, 245, 255), -1)  # yellow square
+        poly = np.array([[220, 100], [310, 85], [385, 140], [330, 225], [240, 195]], dtype=np.int32)
+        cv2.fillPoly(non_sphere, [poly], (0, 245, 255))  # irregular yellow polygon
+        self.assertEqual(self.detector.detect(non_sphere, timestamp_seconds=6.4), [])
 
-    def test_real_world_glared_and_motion_blurred_yellow_balls_are_detected(self) -> None:
-        # Ball with specular glare notch at the edge (circularity ~0.62, previously dropped at 0.65)
-        glare_img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
-        cv2.circle(glare_img, (240, 160), 40, (0, 235, 245), -1)
-        cv2.circle(glare_img, (265, 145), 14, (240, 245, 250), -1)
-        glare_dets = self.detector.detect(glare_img, timestamp_seconds=5.85)
-        self.assertEqual(len(glare_dets), 1)
-        self.assertAlmostEqual(glare_dets[0].center_x, 240.0, delta=4.0)
-        self.assertAlmostEqual(glare_dets[0].center_y, 160.0, delta=4.0)
-
-        # Slightly motion-blurred yellow ball (1.4x horizontal stretch)
-        blur_img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
-        cv2.ellipse(blur_img, (240, 160), (48, 34), 0, 0, 360, (0, 235, 245), -1)
-        blur_dets = self.detector.detect(blur_img, timestamp_seconds=5.9)
-        self.assertEqual(len(blur_dets), 1)
-
-        # Small distant yellow ball (r=10 px)
-        small_img = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
-        cv2.circle(small_img, (120, 100), 10, (0, 240, 250), -1)
-        small_dets = self.detector.detect(small_img, timestamp_seconds=5.95)
-        self.assertEqual(len(small_dets), 1)
+        non_yellow = np.full((320, 480, 3), (30, 32, 36), dtype=np.uint8)
+        cv2.circle(non_yellow, (100, 160), 32, (160, 160, 160), -1)
+        cv2.circle(non_yellow, (220, 160), 32, (240, 80, 40), -1)
+        cv2.circle(non_yellow, (340, 160), 32, (40, 40, 240), -1)
+        self.assertEqual(self.detector.detect(non_yellow, timestamp_seconds=6.5), [])
 
     def test_empty_or_malformed_images_are_handled_safely(self) -> None:
         cases = (

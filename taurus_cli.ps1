@@ -167,7 +167,7 @@ function stop {
 
     if ($Target -in @("pc", "all")) {
         $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-            Where-Object { $_.CommandLine -match 'gesture_ball_tracker|live_3d_server|sim_server' }
+            Where-Object { $_.CommandLine -match 'gesture_ball_tracker|live_3d_server|realtime_dashboard|stable_ball_tracker|sim_server|live_twin_server' }
         if ($procs) {
             foreach ($p in $procs) {
                 Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue

@@ -41,7 +41,13 @@ def draw_detections(
         if is_primary:
             cv2.line(annotated, (cx_img, cy_img), (cx, cy), (0, 180, 255), 1, cv2.LINE_AA)
 
-        cv2.circle(annotated, (cx, cy), r, ring_color, thickness, cv2.LINE_AA)
+        bx = int(getattr(det, "bbox_x", cx - r))
+        by = int(getattr(det, "bbox_y", cy - r))
+        bw = int(getattr(det, "bbox_w", 2 * r))
+        bh = int(getattr(det, "bbox_h", 2 * r))
+        x1, y1 = max(0, bx), max(0, by)
+        x2, y2 = min(w - 1, bx + bw), min(h - 1, by + bh)
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), ring_color, thickness, cv2.LINE_AA)
         cv2.circle(annotated, (cx, cy), 4, (0, 80, 255) if is_primary else ring_color, -1, cv2.LINE_AA)
 
         proj = projections.get(det_id) if projections else None

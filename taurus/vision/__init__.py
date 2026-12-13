@@ -7,6 +7,7 @@ from .yellow_detector import (
     YellowBallDetector,
     build_yellow_mask,
     detect_raw_yellow_balls,
+    detect_yellow_spheres,
 )
 from .visualization import draw_detections
 
@@ -17,5 +18,6 @@ __all__ = [
     "YellowBallDetector",
     "build_yellow_mask",
     "detect_raw_yellow_balls",
+    "detect_yellow_spheres",
     "draw_detections",
 ]

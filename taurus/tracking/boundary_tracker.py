@@ -261,12 +261,16 @@ class BoundaryPanTiltController:
             norm_y = -(by - frame_h / 2.0) / max(1.0, frame_h / 2.0)  # +1 top  .. -1 bottom
 
             d_pan = max(-cfg.max_step_deg, min(cfg.max_step_deg, norm_x * cfg.max_step_deg))
-            d_tilt = max(-cfg.max_step_deg, min(cfg.max_step_deg, norm_y * cfg.max_step_deg))
+            d_tilt = (
+                max(-cfg.max_step_deg, min(cfg.max_step_deg, norm_y * cfg.max_step_deg))
+                if cfg.enable_tilt_tracking
+                else 0.0
+            )
 
             # Zero out axis that is still inside safe zone
             if "LEFT" not in zone and "RIGHT" not in zone:
                 d_pan = 0.0
-            if "TOP" not in zone and "BOTTOM" not in zone:
+            if not cfg.enable_tilt_tracking or ("TOP" not in zone and "BOTTOM" not in zone):
                 d_tilt = 0.0
 
             d_pan, d_tilt = self._apply_polarity(d_pan, d_tilt)
@@ -333,10 +337,15 @@ class BoundaryPanTiltController:
         if self._last_pursuit_ts > 0 and (now - self._last_pursuit_ts) < self.exit_interval_s:
             return None
 
+        pan_dir, tilt_dir = ZONE_VECTORS.get(self._pursuit_zone, (0.0, 0.0))
+        if not cfg.enable_tilt_tracking:
+            tilt_dir = 0.0
+            if pan_dir == 0.0:
+                return None
+
         self._pursuit_steps_sent += 1
         self._last_pursuit_ts = now
 
-        pan_dir, tilt_dir = ZONE_VECTORS.get(self._pursuit_zone, (0.0, 0.0))
         # Slightly taper follow-up pursuit steps so it doesn't overshoot wildly
         decay = 1.0 if self._pursuit_steps_sent == 1 else 0.70
         d_pan = pan_dir * self.pan_step_deg * decay

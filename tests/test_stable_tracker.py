@@ -36,12 +36,14 @@ def _make_cfg(**overrides) -> StableTrackerConfig:
 class DeadbandBallTrackerTests(unittest.TestCase):
     def test_config_loads_exact_deadband_and_limits(self) -> None:
         cfg = load_stable_tracker_config(DEFAULT_CONFIG_PATH)
-        self.assertEqual(cfg.confirm_frames, 5)
+        self.assertEqual(cfg.confirm_frames, 2)
         self.assertEqual(cfg.deadband_width_fraction, 0.30)
         self.assertEqual(cfg.deadband_height_fraction, 0.50)
         self.assertEqual(cfg.deadband_inner_fraction, 0.80)
-        self.assertEqual(cfg.outside_confirm_frames, 3)
-        self.assertEqual(cfg.min_move_deg, 2.0)
+        self.assertEqual(cfg.outside_confirm_frames, 2)
+        self.assertEqual(cfg.min_move_deg, 1.5)
+        self.assertEqual(cfg.max_step_deg, 3.5)
+        self.assertFalse(cfg.enable_tilt_tracking)
         self.assertTrue(cfg.detach_pan_when_idle)
         self.assertTrue(cfg.detach_tilt_when_idle)
         self.assertTrue(cfg.one_servo_at_a_time)
@@ -58,7 +60,9 @@ class DeadbandBallTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.snapshot().tilt_deg, 0.0)
 
     def test_ball_requires_5_consecutive_frames_before_any_movement(self) -> None:
-        tracker = StableBallTracker(_make_cfg(step_interval_s=0.01, pos_alpha=1.0))
+        tracker = StableBallTracker(
+            _make_cfg(confirm_frames=5, outside_confirm_frames=3, step_interval_s=0.01, pos_alpha=1.0)
+        )
         t = 1.0
         # 4 frames far outside deadband -> still confirming -> ZERO movement
         for _ in range(4):
@@ -148,6 +152,30 @@ class DeadbandBallTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.state, TrackerState.IDLE)
         self.assertEqual(tracker.snapshot().pan_deg, pan_when_removed)
 
+    def test_pan_only_default_never_tilts_for_vertical_ball(self) -> None:
+        tracker = StableBallTracker(_make_cfg(step_interval_s=0.01, pos_alpha=1.0))
+        t = 1.0
+        # Ball near very top edge (y=60) and horizontally centered -> ZERO movement (pan-only!)
+        for _ in range(15):
+            self.assertIsNone(tracker.update(ball_pos=(640.0, 60.0), frame_w=W, frame_h=H, now=t))
+            t += 0.05
+        self.assertEqual(tracker.snapshot().tilt_deg, 0.0)
+        self.assertEqual(tracker.snapshot().tilt_outside_frames, 0)
+
+        # Ball in top-right corner -> ONLY pan moves, tilt remains 0.0
+        cmd = None
+        for _ in range(10):
+            c = tracker.update(ball_pos=(1050.0, 60.0), frame_w=W, frame_h=H, now=t)
+            if c is not None:
+                cmd = c
+            t += 0.05
+        self.assertIsNotNone(cmd)
+        assert cmd is not None
+        self.assertEqual(cmd.axis, "pan")
+        self.assertGreater(cmd.d_pan_deg, 0.0)
+        self.assertEqual(cmd.d_tilt_deg, 0.0)
+        self.assertEqual(tracker.snapshot().tilt_deg, 0.0)
+
     def test_corrections_under_2_deg_ignored_and_invert_flags_work(self) -> None:
         # Very low kp -> correction < 2 deg -> ignored
         tracker_small = StableBallTracker(_make_cfg(kp_pan=0.05, step_interval_s=0.01, pos_alpha=1.0))
@@ -156,16 +184,17 @@ class DeadbandBallTrackerTests(unittest.TestCase):
             self.assertIsNone(tracker_small.update(ball_pos=(860.0, 360.0), frame_w=W, frame_h=H, now=t))
             t += 0.05
 
-        # Inverted tilt flips sign of tilt step when ball is above deadband (y=80)
-        tracker_inv = StableBallTracker(_make_cfg(invert_tilt=True, step_interval_s=0.01, pos_alpha=1.0))
+        # Inverted pan flips sign of pan step when ball is right of deadband (x=1100)
+        tracker_inv = StableBallTracker(_make_cfg(invert_pan=True, step_interval_s=0.01, pos_alpha=1.0))
         t = 1.0
         for _ in range(7):
-            cmd = tracker_inv.update(ball_pos=(640.0, 80.0), frame_w=W, frame_h=H, now=t)
+            cmd = tracker_inv.update(ball_pos=(1100.0, 360.0), frame_w=W, frame_h=H, now=t)
             t += 0.05
         self.assertIsNotNone(cmd)
         assert cmd is not None
-        self.assertEqual(cmd.axis, "tilt")
-        self.assertLess(cmd.d_tilt_deg, 0.0)
+        self.assertEqual(cmd.axis, "pan")
+        self.assertLess(cmd.d_pan_deg, 0.0)
+        self.assertEqual(cmd.d_tilt_deg, 0.0)
 
     def test_overlay_draws_without_mutating_source(self) -> None:
         tracker = StableBallTracker(_make_cfg())

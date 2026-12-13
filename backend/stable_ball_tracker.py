@@ -171,12 +171,15 @@ def main() -> int:
                     vis = cv2.addWeighted(vis, 0.55, mask_bgr, 0.65, 0)
 
                 for det in dets:
+                    x1, y1 = max(0, det.bbox_x), max(0, det.bbox_y)
+                    x2, y2 = min(fw - 1, det.bbox_x + det.bbox_w), min(fh - 1, det.bbox_y + det.bbox_h)
+                    cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 235, 255), 3, cv2.LINE_AA)
                     cv2.circle(
                         vis,
                         (int(round(det.center_x)), int(round(det.center_y))),
-                        max(5, int(round(det.radius))),
+                        4,
                         (60, 255, 110),
-                        2,
+                        -1,
                         cv2.LINE_AA,
                     )
 
