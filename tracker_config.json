@@ -37,7 +37,7 @@
     "enable_tilt_tracking": false,
     "pan_limits_deg": [-90.0, 90.0],
     "tilt_limits_deg": [-90.0, 90.0],
-    "invert_pan": true,
+    "invert_pan": false,
     "invert_tilt": false,
     "min_move_deg": 1.5,
     "kp_pan": 0.16,
